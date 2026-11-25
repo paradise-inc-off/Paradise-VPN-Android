@@ -1,6 +1,6 @@
 
 <p align="center">
-  <img src="assets/banner.png" alt="Баннер" width="70%">
+  <img src="banner.png" alt="Баннер" width="700">
 </p>
 
 <p align="center">
