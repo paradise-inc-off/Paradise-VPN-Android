@@ -15,3 +15,15 @@ captures/
 *.pfx
 logcat.txt
 app/release/
+
+# Local signing material, environment settings, and build artifacts.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+keystore.properties
+signing.properties
+*.apk
+*.aab
+*.log
