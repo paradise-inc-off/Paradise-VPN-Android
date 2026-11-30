@@ -1,0 +1,31 @@
+<resources>
+    <string name="app_name">Paradise VPN</string>
+    <string name="vpn_channel_name">Paradise VPN</string>
+    <string name="vpn_channel_description">Paradise VPN connection status</string>
+    <string name="vpn_notification_connecting">Paradise is connecting…</string>
+    <string name="vpn_notification_connected">Paradise VPN is protecting your connection</string>
+    <string name="vpn_notification_disconnect">Disconnect</string>
+    <string name="vpn_permission_denied">Android did not allow the VPN connection</string>
+    <string name="vpn_permission_denied_toast">VPN permission was not granted</string>
+    <string name="vpn_missing_parameters">Could not read VPN connection parameters</string>
+    <string name="vpn_tun_failed">Android could not create the TUN interface</string>
+    <string name="vpn_geo_assets_failed">Could not prepare Xray routing databases (geoip/geosite). Rebuild the app and try again.</string>
+    <string name="vpn_device_limit">Device limit reached. Disconnect an old device in Subscription.</string>
+    <string name="vpn_xray_json_failed">Could not get Xray JSON from Paradise Backend.</string>
+    <string name="vpn_xray_config_failed">Xray rejected the Paradise Backend configuration. Refresh the subscription configuration and try again.</string>
+    <string name="vpn_xray_start_failed">Xray could not start the selected location. Refresh the configuration and try again.</string>
+    <string name="vpn_health_check_failed">VPN started, but the server did not confirm internet access. Paradise tried to reconnect.</string>
+    <string name="vpn_generic_error">Could not connect VPN</string>
+    <string name="tile_connected">Connected</string>
+    <string name="tile_connected_profile">Connected · %1$s</string>
+    <string name="tile_connecting">Connecting…</string>
+    <string name="tile_disconnecting">Disconnecting…</string>
+    <string name="tile_error">Connection error</string>
+    <string name="tile_disconnected">Disconnected</string>
+    <string name="tile_content_description">Paradise VPN. %1$s</string>
+    <string name="quick_login_required">Sign in to Paradise VPN first</string>
+    <string name="quick_no_subscription">No active subscription</string>
+    <string name="quick_subscription_url_missing">Subscription link is not available yet</string>
+    <string name="subscription_refresh_worker_name">Paradise VPN configuration refresh</string>
+    <string name="vpn_profile_dns_unavailable">No IPv4 DNS is available in this profile. Refresh your subscription.</string>
+</resources>

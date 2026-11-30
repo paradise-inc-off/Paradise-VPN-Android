@@ -98,3 +98,9 @@ Paradise VPN Infrastructure
   <b>Paradise VPN for Android</b><br>
   Скорость. Приватность. Нативность.
 </p>
+
+## Сборка из исходников
+
+Установите JDK 17 и Android SDK с платформой API 37. Для отладочного APK запустите `./gradlew assembleDebug`. Команда `./gradlew testDebugUnitTest lintDebug` запускает модульные тесты и Android Lint.
+
+В репозитории уже лежит AAR с исправленным ядром Xray. Инструкции по его пересборке находятся в [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

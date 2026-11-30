@@ -1,0 +1,31 @@
+<resources>
+    <string name="app_name">Paradise VPN</string>
+    <string name="vpn_channel_name">Paradise VPN</string>
+    <string name="vpn_channel_description">Состояние VPN-подключения Paradise</string>
+    <string name="vpn_notification_connecting">Paradise подключается…</string>
+    <string name="vpn_notification_connected">Paradise VPN защищает соединение</string>
+    <string name="vpn_notification_disconnect">Отключить</string>
+    <string name="vpn_permission_denied">Android не разрешил создать VPN-подключение</string>
+    <string name="vpn_permission_denied_toast">Разрешение на VPN не выдано</string>
+    <string name="vpn_missing_parameters">Не удалось прочитать параметры VPN-подключения</string>
+    <string name="vpn_tun_failed">Android не смог создать TUN-интерфейс</string>
+    <string name="vpn_geo_assets_failed">Не удалось подготовить базы маршрутизации Xray (geoip/geosite). Пересоберите приложение и попробуйте снова.</string>
+    <string name="vpn_device_limit">Достигнут лимит устройств. Отключите старое устройство в «Подписке».</string>
+    <string name="vpn_xray_json_failed">Не удалось получить Xray JSON из Paradise Backend.</string>
+    <string name="vpn_xray_config_failed">Xray не принял конфигурацию Paradise Backend. Обновите конфигурацию подписки и попробуйте снова.</string>
+    <string name="vpn_xray_start_failed">Xray не смог запустить выбранную локацию. Обновите конфигурацию и попробуйте снова.</string>
+    <string name="vpn_health_check_failed">VPN запустился, но сервер не подтвердил доступ в интернет. Paradise попробовал переподключиться.</string>
+    <string name="vpn_generic_error">Не удалось подключить VPN</string>
+    <string name="tile_connected">Подключено</string>
+    <string name="tile_connected_profile">Подключено · %1$s</string>
+    <string name="tile_connecting">Подключение…</string>
+    <string name="tile_disconnecting">Отключение…</string>
+    <string name="tile_error">Ошибка подключения</string>
+    <string name="tile_disconnected">Отключено</string>
+    <string name="tile_content_description">Paradise VPN. %1$s</string>
+    <string name="quick_login_required">Сначала войдите в Paradise VPN</string>
+    <string name="quick_no_subscription">Нет активной подписки</string>
+    <string name="quick_subscription_url_missing">Ссылка подписки пока недоступна</string>
+    <string name="subscription_refresh_worker_name">Обновление конфигурации Paradise VPN</string>
+    <string name="vpn_profile_dns_unavailable">В профиле нет доступного IPv4 DNS. Обновите подписку.</string>
+</resources>

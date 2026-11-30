@@ -1,0 +1,5 @@
+<resources>
+    <color name="launcher_background">#C2491C</color>
+    <color name="splash_background">#F4EEE5</color>
+    <color name="splash_mark">#27211D</color>
+</resources>
