@@ -243,7 +243,7 @@ fun ServersScreen(
     var pinnedIds by remember { mutableStateOf(pinnedStore.pinnedIds()) }
     val items = remember(nodes, pinnedIds) {
         buildList {
-            add(ServerItem("auto", "", "Auto", tr("Автоматическая маршрутизация", "Automatic routing"), null, null, true))
+            add(ServerItem("auto", "", "Auto", tr("Обход глушилок | работает Gemini", "Bypasses blocks | Gemini works"), null, null, true))
             nodes
                 .filterNot { it.name.contains("auto", ignoreCase = true) }
                 .sortedWith(compareByDescending<ParadiseNode> { it.id in pinnedIds }.thenBy { it.displayName })

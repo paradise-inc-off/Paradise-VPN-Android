@@ -230,7 +230,7 @@ fun HomeScreen(
                                 fontWeight = FontWeight.Bold,
                             )
                             Text(
-                                if (selectedServerId == "auto") tr("Автоматическая маршрутизация", "Automatic routing") else tr("Выбранная локация", "Selected location"),
+                                if (selectedServerId == "auto") tr("Обход глушилок | работает Gemini", "Bypasses blocks | Gemini works") else tr("Выбранная локация", "Selected location"),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
