@@ -101,7 +101,7 @@ Paradise VPN Infrastructure
 
 ## Сборка из исходников
 
-Установите JDK 17 и Android SDK с платформой API 37. Для отладочного APK запустите `./gradlew assembleDebug`. Команда `./gradlew testDebugUnitTest lintDebug` запускает модульные тесты и Android Lint.
+Установите JDK 25 и Android SDK с платформой API 37.0. Для отладочного APK запустите `./gradlew assembleDebug`. Команда `./gradlew testDebugUnitTest lintDebug` запускает модульные тесты и Android Lint.
 
 В репозитории уже лежит AAR с исправленным ядром Xray. Инструкции по его пересборке находятся в [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
