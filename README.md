@@ -13,9 +13,6 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=for-the-badge&logo=android&logoColor=white" alt="Android 8+">
   <img src="https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white" alt="Kotlin">
-  <a href="https://www.virustotal.com/gui/file/eef5bcb36fe40ff6f25c921b28082caebba4ba6a642c012a2650e4ea558ee45f">
-    <img src="https://img.shields.io/badge/VirusTotal-Проверить-394EFF?style=for-the-badge&logo=virustotal&logoColor=white" alt="VirusTotal">
-  </a>
 </p>
 
 Официальный Android-клиент **Paradise VPN** с нативным VPN-движком, современным интерфейсом **Material 3 Expressive** и полным управлением сервисом прямо из приложения.
