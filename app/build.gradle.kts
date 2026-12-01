@@ -30,8 +30,8 @@ android {
         applicationId = "su.paradisevpn.android"
         minSdk = 26
         targetSdk = 37
-        versionCode = 32
-        versionName = "2.0.1"
+        versionCode = 33
+        versionName = "2.0.2"
     }
 
     compileOptions {

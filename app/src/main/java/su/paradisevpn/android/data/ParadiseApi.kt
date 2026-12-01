@@ -194,14 +194,28 @@ class ParadiseApi(
 
     suspend fun renewSubscription(
         periodDays: Int,
-        subscriptionId: Long? = null,
+        subscription: ParadiseSubscription,
     ): ParadiseRenewalResult = withContext(Dispatchers.IO) {
         require(periodDays > 0) { t("Период продления должен быть больше нуля", "Renewal period must be greater than zero") }
-        val path = withSubscriptionId("/cabinet/subscription/renew", subscriptionId)
+        val endDate = runCatching { java.time.OffsetDateTime.parse(subscription.endDate).toInstant() }.getOrNull()
+        require(subscription.id > 0 && endDate != null) {
+            t("Обновите данные подписки перед продлением.", "Refresh subscription details before renewing.")
+        }
+        val endMicros = endDate.epochSecond * 1_000_000 + endDate.nano / 1_000
+        val key = "paradise:renewal:${subscription.id}:$periodDays:$endMicros"
+        val hash = java.security.MessageDigest.getInstance("SHA-256").digest(key.toByteArray(Charsets.UTF_8))
+        hash[6] = ((hash[6].toInt() and 0x0F) or 0x80).toByte()
+        hash[8] = ((hash[8].toInt() and 0x3F) or 0x80).toByte()
+        val uuid = java.nio.ByteBuffer.wrap(hash)
+        val operationId = java.util.UUID(uuid.long, uuid.long)
+        val path = withSubscriptionId("/cabinet/subscription/renew", subscription.id)
         authenticatedRequest(
             "POST",
             path,
-            JSONObject().put("period_days", periodDays),
+            JSONObject()
+                .put("period_days", periodDays)
+                .put("operation_id", operationId.toString())
+                .put("expected_end_date", subscription.endDate),
         ).let { parseObject(it.body).toRenewalResult() }
     }
 

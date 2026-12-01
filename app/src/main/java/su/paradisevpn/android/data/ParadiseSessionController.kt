@@ -621,7 +621,7 @@ class ParadiseSessionController(context: Context) {
         if (periodDays <= 0) return false
         state = state.copy(renewalLoading = true, error = null, message = null)
         return try {
-            api.renewSubscription(periodDays, subscription.id)
+            api.renewSubscription(periodDays, subscription)
             state = state.copy(
                 renewalLoading = false,
                 message = t("Подписка продлена", "Subscription renewed"),
