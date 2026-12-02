@@ -210,6 +210,7 @@ class ParadiseVpnService : VpnService() {
                     domainRoutingEnabled = domainRoutingPrefs.isEnabled,
                     domainRoutingWhitelist = domainRoutingPrefs.isWhitelist,
                     domainRoutingRules = domainRoutingPrefs.selectedDomains,
+                    blockAdsAndTrackers = domainRoutingPrefs.blockAdsAndTrackers,
                 )
                 val tun = establishTun(profile.name, finalConfig)
                     ?: throw IllegalStateException(str(R.string.vpn_tun_failed))

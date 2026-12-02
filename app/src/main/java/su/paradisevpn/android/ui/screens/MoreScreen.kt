@@ -370,6 +370,22 @@ fun MoreScreen(
             trailingContent = { Icon(AppIcons.KeyboardArrowRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant) }
         )
         Spacer(Modifier.height(10.dp))
+        var blockAdsAndTrackers by remember { mutableStateOf(domainRoutingPrefs.blockAdsAndTrackers) }
+        SettingsRow(
+            icon = AppIcons.VisibilityOff,
+            title = tr("Блокировать рекламу и трекеры", "Block ads and trackers"),
+            subtitle = tr("Применится при следующем подключении", "Applies on the next connection"),
+            checked = blockAdsAndTrackers,
+            onClick = {
+                val next = !blockAdsAndTrackers
+                blockAdsAndTrackers = next
+                domainRoutingPrefs.blockAdsAndTrackers = next
+            },
+            trailingContent = {
+                ParadiseSwitch(checked = blockAdsAndTrackers, onCheckedChange = null)
+            },
+        )
+        Spacer(Modifier.height(10.dp))
         }
 
         val statsStore = remember(context) { su.paradisevpn.android.data.VpnStatsStore(context) }

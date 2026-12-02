@@ -47,6 +47,7 @@ object XrayTunConfigAdapter {
         domainRoutingEnabled: Boolean = false,
         domainRoutingWhitelist: Boolean = false,
         domainRoutingRules: Set<String> = emptySet(),
+        blockAdsAndTrackers: Boolean = false,
     ): String {
         val root = runCatching { JSONObject(profile.rawConfig) }.getOrElse {
             throw SubscriptionFeedException("Paradise Backend вернул повреждённый Xray JSON")
@@ -111,6 +112,8 @@ object XrayTunConfigAdapter {
             )
         }
 
+        if (blockAdsAndTrackers) applyAdBlocking(root, tunInbound)
+
         return root.toString()
     }
 
@@ -148,6 +151,53 @@ object XrayTunConfigAdapter {
 
     private fun unsafeProfile(): Nothing =
         throw SubscriptionFeedException("Профиль Xray содержит неподдерживаемые или небезопасные настройки")
+
+    private fun applyAdBlocking(root: JSONObject, tunInbound: JSONObject) {
+        val outbounds = root.optJSONArray("outbounds") ?: return
+        val outboundEntries = (0 until outbounds.length()).mapNotNull(outbounds::optJSONObject)
+        val routing = root.optJSONObject("routing") ?: JSONObject()
+        val balancers = routing.optJSONArray("balancers") ?: JSONArray()
+        val selectors = buildSet {
+            for (index in 0 until balancers.length()) {
+                val entries = balancers.optJSONObject(index)?.optJSONArray("selector") ?: continue
+                for (entry in 0 until entries.length()) add(entries.getString(entry))
+            }
+        }
+        // Xray matches balancer selectors by prefix. Keep the local block out of provider groups.
+        val usedTags = outboundEntries.map { it.optString("tag") }.toSet()
+        val tag = sequenceOf("paradise-ad-block", "local-ad-block", "_paradise-ad-block")
+            .firstOrNull { candidate -> candidate !in usedTags && selectors.none(candidate::startsWith) }
+        val blockTag = if (tag != null) {
+            outbounds.put(JSONObject().put("tag", tag).put("protocol", "blackhole"))
+            tag
+        } else {
+            // A catch-all selector cannot exclude a newly added outbound.
+            outboundEntries.firstOrNull {
+                it.optString("protocol") == "blackhole" && it.optString("tag").isNotBlank()
+            }?.getString("tag") ?: return
+        }
+
+        val sniffing = tunInbound.optJSONObject("sniffing") ?: JSONObject()
+        if (!sniffing.optBoolean("enabled")) {
+            sniffing.put("enabled", true)
+                .put("destOverride", JSONArray(listOf("http", "tls", "quic")))
+                .put("metadataOnly", false)
+                .put("routeOnly", true)
+            tunInbound.put("sniffing", sniffing)
+        }
+
+        root.put("routing", routing)
+        val existingRules = routing.optJSONArray("rules") ?: JSONArray()
+        val rules = JSONArray().put(
+            JSONObject()
+                .put("type", "field")
+                .put("inboundTag", JSONArray().put(tunInbound.getString("tag")))
+                .put("domain", JSONArray().put("geosite:category-ads-all"))
+                .put("outboundTag", blockTag),
+        )
+        for (index in 0 until existingRules.length()) rules.put(existingRules.get(index))
+        routing.put("rules", rules)
+    }
 
     private fun applyDomainRouting(
         root: JSONObject,

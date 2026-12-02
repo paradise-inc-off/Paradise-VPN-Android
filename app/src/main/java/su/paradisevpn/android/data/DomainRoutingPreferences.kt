@@ -25,6 +25,10 @@ class DomainRoutingPreferences(context: Context) {
         get() = prefs.getBoolean(KEY_IS_WHITELIST, false)
         set(value) { prefs.edit().putBoolean(KEY_IS_WHITELIST, value).apply() }
 
+    var blockAdsAndTrackers: Boolean
+        get() = prefs.getBoolean("block_ads_and_trackers", false)
+        set(value) { prefs.edit().putBoolean("block_ads_and_trackers", value).apply() }
+
     /** Raw set of apex/subdomain patterns, e.g. {"google.com", "reddit.com"} */
     var selectedDomains: Set<String>
         get() = prefs.getStringSet(KEY_SELECTED_DOMAINS, emptySet()) ?: emptySet()

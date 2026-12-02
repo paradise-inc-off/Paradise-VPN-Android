@@ -138,6 +138,44 @@ class XrayTunConfigAdapterTest {
     }
 
     @Test
+    fun adBlockingPreservesProviderRoutingAndUsesAnUnusedTag() {
+        for ((name, fixture) in listOf("Germany" to MANUAL_SOURCE, "Auto" to STALL_SOURCE)) {
+            val source = JSONObject(fixture)
+            source.getJSONArray("outbounds").put(
+                JSONObject().put("tag", "paradise-ad-block").put("protocol", "blackhole"),
+            )
+            if (name == "Auto") {
+                source.getJSONObject("routing").getJSONArray("balancers").getJSONObject(0)
+                    .getJSONArray("selector").put("paradise-")
+            }
+            val profile = profile(name, source)
+            val baseline = JSONObject(XrayTunConfigAdapter.prepare(profile))
+            val filtered = JSONObject(XrayTunConfigAdapter.prepare(profile, blockAdsAndTrackers = true))
+            val inbound = filtered.getJSONArray("inbounds").getJSONObject(0)
+            assertFalse(baseline.getJSONArray("inbounds").getJSONObject(0).has("sniffing"))
+            assertTrue(inbound.getJSONObject("sniffing").getBoolean("routeOnly"))
+
+            val routing = filtered.getJSONObject("routing")
+            val originalRouting = baseline.getJSONObject("routing")
+            val rules = routing.getJSONArray("rules")
+            val block = rules.getJSONObject(0)
+            assertEquals("geosite:category-ads-all", block.getJSONArray("domain").getString(0))
+            assertEquals(inbound.getString("tag"), block.getJSONArray("inboundTag").getString(0))
+            assertEquals("local-ad-block", block.getString("outboundTag"))
+            val outbounds = filtered.getJSONArray("outbounds")
+            assertEquals("blackhole", outbounds.getJSONObject(outbounds.length() - 1).getString("protocol"))
+
+            val originalRules = originalRouting.optJSONArray("rules")
+            assertEquals(1 + (originalRules?.length() ?: 0), rules.length())
+            for (index in 0 until (originalRules?.length() ?: 0)) {
+                assertEquals(originalRules!!.getJSONObject(index).toString(), rules.getJSONObject(index + 1).toString())
+            }
+            assertEquals(originalRouting.optJSONArray("balancers")?.toString(), routing.optJSONArray("balancers")?.toString())
+            assertEquals(baseline.optJSONObject("dns")?.toString(), filtered.optJSONObject("dns")?.toString())
+        }
+    }
+
+    @Test
     fun prepareKeepsBackendProbeUrl() {
         val source = JSONObject(MANUAL_SOURCE)
         source.getJSONObject("burstObservatory").put(
