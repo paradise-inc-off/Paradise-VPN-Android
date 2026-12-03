@@ -108,3 +108,7 @@ Paradise VPN Infrastructure
 по [GPL-3.0-only](LICENSE.txt). Условия для брендинга и сторонних компонентов
 описаны в [COPYRIGHT.md](COPYRIGHT.md) и
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## Trademark Policy
+
+See [TRADEMARKS.md](TRADEMARKS.md) for permitted uses of the Paradise VPN brand, including redistribution and third-party packaging.

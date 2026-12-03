@@ -13,3 +13,5 @@ the Paradise VPN branding in the repository previews.
 Third-party software, data, fonts, and artwork retain their respective
 licenses. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and the
 [font license files](app/src/main/assets/font-licenses).
+
+See [TRADEMARKS.md](TRADEMARKS.md) for permissions to use the Paradise VPN brand.
