@@ -211,6 +211,7 @@ class ParadiseVpnService : VpnService() {
                     domainRoutingWhitelist = domainRoutingPrefs.isWhitelist,
                     domainRoutingRules = domainRoutingPrefs.selectedDomains,
                     blockAdsAndTrackers = domainRoutingPrefs.blockAdsAndTrackers,
+                    fragmentation = su.paradisevpn.android.data.FragmentationPreferences(applicationContext).options,
                 )
                 val tun = establishTun(profile.name, finalConfig)
                     ?: throw IllegalStateException(str(R.string.vpn_tun_failed))
@@ -274,7 +275,7 @@ class ParadiseVpnService : VpnService() {
                 if (latestNetwork != null && latestNetwork != tunBoundNetwork) {
                     scheduleNetworkRebuild(latestNetwork)
                 }
-                startTunnelWatch(request, generation)
+                startTunnelWatch(request, generation, XrayTunConfigAdapter.usesBalancer(finalConfig))
                 ParadiseVpnTileService.requestUpdate(this@ParadiseVpnService)
                 updateNotification(profile.name, connecting = false)
                 debugLog("VPN connected using ${profile.name}; delay=${latencyMs}ms")
@@ -537,12 +538,7 @@ class ParadiseVpnService : VpnService() {
         }
     }
 
-    /**
-     * Auto can stay "connected" while leastLoad is pinned to a node that no longer
-     * answers. A couple of failed delay checks rebuild the core, which is what a manual
-     * reconnect does, without asking the user to toggle VPN.
-     */
-    private fun startTunnelWatch(request: VpnConnectionRequest, generation: Int) {
+    private fun startTunnelWatch(request: VpnConnectionRequest, generation: Int, usesBalancer: Boolean) {
         if (tunnelGeneration.get() != generation) return
         healthJob?.cancel()
         healthJob = serviceScope.launch {
@@ -558,9 +554,11 @@ class ParadiseVpnService : VpnService() {
                     continue
                 }
                 val controller = coreController
-                val delayMs = if (controller == null) -1L else measureTunnelDelay(controller)
+                // A failed HTTP destination says nothing about the other provider routes.
+                val healthy = controller != null && controller.isRunning &&
+                    (usesBalancer || measureTunnelDelay(controller) >= 0L)
                 if (tunnelGeneration.get() != generation) return@launch
-                if (delayMs >= 0L) {
+                if (healthy) {
                     failures = 0
                 } else {
                     failures++

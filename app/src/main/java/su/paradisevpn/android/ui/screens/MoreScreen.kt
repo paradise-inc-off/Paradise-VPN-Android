@@ -386,6 +386,8 @@ fun MoreScreen(
             },
         )
         Spacer(Modifier.height(10.dp))
+        FragmentationSettings()
+        Spacer(Modifier.height(10.dp))
         }
 
         val statsStore = remember(context) { su.paradisevpn.android.data.VpnStatsStore(context) }

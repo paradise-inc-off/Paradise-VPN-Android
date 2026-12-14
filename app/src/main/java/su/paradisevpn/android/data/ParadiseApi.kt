@@ -38,7 +38,7 @@ class ParadiseApi(
     }
 
     /**
-     * Request a password reset email from Bedolaga Cabinet.
+     * Request a password reset email from the cabinet API.
      * Backend always returns 200 to prevent email enumeration.
      */
     suspend fun requestPasswordReset(email: String) = withContext(Dispatchers.IO) {

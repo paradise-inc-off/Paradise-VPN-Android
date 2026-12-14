@@ -236,7 +236,7 @@ class XrayTunConfigAdapterTest {
         val error = assertThrows(SubscriptionFeedException::class.java) {
             XrayTunConfigAdapter.prepare(profile("Auto", source))
         }
-        assertTrue(error.message.orEmpty().contains("proxy-6"))
+        assertTrue(error.message.orEmpty().contains("whitelist"))
     }
 
     @Test
@@ -258,8 +258,23 @@ class XrayTunConfigAdapterTest {
     }
 
     @Test
-    fun prepareRejectsUnexpandedRemnawaveTemplate() {
-        val source = JSONObject().put("remnawave", JSONObject())
+    fun acceptsMultipleSelectorsWhenOneMatchesInAnUnnamedBalancerProfile() {
+        val source = JSONObject()
+            .put("outbounds", org.json.JSONArray().put(JSONObject().put("tag", "primary-1").put("protocol", "vless")))
+            .put("routing", JSONObject().put("balancers", org.json.JSONArray().put(
+                JSONObject().put("tag", "egress").put("selector", org.json.JSONArray(listOf("absent", "primary"))),
+            )))
+
+        val config = XrayTunConfigAdapter.prepare(profile("Manual", source))
+
+        assertTrue(XrayTunConfigAdapter.usesBalancer(config))
+        assertEquals(source.getJSONObject("routing").toString(), JSONObject(config).getJSONObject("routing").toString())
+        assertFalse(XrayTunConfigAdapter.usesBalancer("{}"))
+    }
+
+    @Test
+    fun prepareRejectsUnexpandedProviderTemplate() {
+        val source = JSONObject().put("provider", JSONObject().put("injectHosts", org.json.JSONArray()))
         assertThrows(SubscriptionFeedException::class.java) {
             XrayTunConfigAdapter.prepare(profile("Germany", source))
         }
@@ -310,6 +325,34 @@ class XrayTunConfigAdapterTest {
         .put("selector", org.json.JSONArray().put(selector))
         .put("fallbackTag", fallback)
         .put("strategy", JSONObject().put("type", "leastLoad"))
+
+    @Test
+    fun fragmentationChangesOnlyEligibleTransportSettings() {
+        val source = JSONObject("""{
+            "routing":{"balancers":[{"tag":"auto-egress","selector":["edge"],"fallbackTag":"reserve"}]},
+            "outbounds":[
+                {"tag":"edge","protocol":"vless","streamSettings":{"network":"raw","security":"reality"}},
+                {"tag":"reserve","protocol":"vless","streamSettings":{"network":"tcp","security":"tls","finalmask":{"tcp":[{"type":"fragment","settings":{"length":"3-5"}}]}}},
+                {"tag":"direct","protocol":"freedom"}
+            ]
+        }""")
+        val enabled = su.paradisevpn.android.data.FragmentationOptions(enabled = true)
+        val prepared = JSONObject(XrayTunConfigAdapter.prepare(profile("Sample", source), fragmentation = enabled))
+        val outbounds = prepared.getJSONArray("outbounds")
+        val original = source.getJSONArray("outbounds")
+        val fragment = outbounds.getJSONObject(0).getJSONObject("streamSettings")
+            .getJSONObject("finalmask").getJSONArray("tcp").getJSONObject(0)
+        assertEquals("fragment", fragment.getString("type"))
+        assertEquals("tlshello", fragment.getJSONObject("settings").getString("packets"))
+        assertEquals("100-200", fragment.getJSONObject("settings").getJSONArray("lengths").getString(0))
+        assertEquals(original.getJSONObject(1).toString(), outbounds.getJSONObject(1).toString())
+        assertEquals(original.getJSONObject(2).toString(), outbounds.getJSONObject(2).toString())
+        assertEquals(source.getJSONObject("routing").toString(), prepared.getJSONObject("routing").toString())
+        val disabled = JSONObject(XrayTunConfigAdapter.prepare(profile("Sample", source)))
+        assertEquals(original.toString(), disabled.getJSONArray("outbounds").toString())
+        assertFalse(enabled.copy(length = "0-10").isValid)
+        assertFalse(enabled.copy(interval = "20-10").isValid)
+    }
 
     private fun profile(
         name: String,

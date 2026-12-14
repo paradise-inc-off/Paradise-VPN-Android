@@ -2,6 +2,7 @@ package su.paradisevpn.android.vpn
 
 import org.json.JSONArray
 import org.json.JSONObject
+import su.paradisevpn.android.data.FragmentationOptions
 import su.paradisevpn.android.data.ParadiseXrayProfile
 import su.paradisevpn.android.data.SubscriptionFeedException
 import java.util.Locale
@@ -48,6 +49,7 @@ object XrayTunConfigAdapter {
         domainRoutingWhitelist: Boolean = false,
         domainRoutingRules: Set<String> = emptySet(),
         blockAdsAndTrackers: Boolean = false,
+        fragmentation: FragmentationOptions = FragmentationOptions(),
     ): String {
         val root = runCatching { JSONObject(profile.rawConfig) }.getOrElse {
             throw SubscriptionFeedException("Paradise Backend вернул повреждённый Xray JSON")
@@ -57,13 +59,15 @@ object XrayTunConfigAdapter {
         // removed before the client receives XRAY_JSON. If this key is still here,
         // starting Xray would lose the injected Auto outbounds and could silently
         // destroy the whitelist-bypass fallback logic, so fail loudly instead.
-        if (root.has("remnawave") || root.has("Paradise Backend")) {
+        if (root.has("injectHosts") || root.has("Paradise Backend") ||
+            root.keys().asSequence().any { root.optJSONObject(it)?.has("injectHosts") == true }
+        ) {
             throw SubscriptionFeedException(
                 "Paradise Backend вернул исходный XRAY_JSON-шаблон вместо готового профиля. Проверьте Response Rule и назначение Xray JSON template.",
             )
         }
 
-        if (profile.isAuto) validateAutoProfile(root)
+        validateBalancers(root)
 
         // Carry the client inbound's sniffing policy into the Android TUN.
         val originalInbounds = root.optJSONArray("inbounds")
@@ -113,6 +117,7 @@ object XrayTunConfigAdapter {
         }
 
         if (blockAdsAndTrackers) applyAdBlocking(root, tunInbound)
+        if (fragmentation.enabled && fragmentation.isValid) applyFragmentation(root, fragmentation)
 
         return root.toString()
     }
@@ -151,6 +156,30 @@ object XrayTunConfigAdapter {
 
     private fun unsafeProfile(): Nothing =
         throw SubscriptionFeedException("Профиль Xray содержит неподдерживаемые или небезопасные настройки")
+
+    private fun applyFragmentation(root: JSONObject, options: FragmentationOptions) {
+        val outbounds = root.optJSONArray("outbounds") ?: return
+        val protocols = setOf("vless", "vmess", "trojan", "shadowsocks")
+        val transports = setOf("", "tcp", "raw", "ws", "websocket", "httpupgrade", "xhttp", "splithttp")
+        for (index in 0 until outbounds.length()) {
+            val outbound = outbounds.optJSONObject(index) ?: continue
+            val stream = outbound.optJSONObject("streamSettings") ?: continue
+            if (outbound.optString("protocol") !in protocols || stream.optString("network") !in transports ||
+                stream.optString("security") !in setOf("tls", "reality")
+            ) continue
+
+            val mask = stream.optJSONObject("finalmask") ?: JSONObject()
+            if (stream.has("finalmask") && !stream.isNull("finalmask") && stream.optJSONObject("finalmask") == null) continue
+            // The profile may depend on how its own TCP masks are ordered.
+            if (mask.has("tcp") && !mask.isNull("tcp") && mask.optJSONArray("tcp")?.length() != 0) continue
+            val settings = JSONObject()
+                .put("packets", options.packets)
+                .put("lengths", JSONArray().put(options.length.trim()))
+                .put("delays", JSONArray().put(options.interval.trim()))
+            mask.put("tcp", JSONArray().put(JSONObject().put("type", "fragment").put("settings", settings)))
+            stream.put("finalmask", mask)
+        }
+    }
 
     private fun applyAdBlocking(root: JSONObject, tunInbound: JSONObject) {
         val outbounds = root.optJSONArray("outbounds") ?: return
@@ -273,46 +302,36 @@ object XrayTunConfigAdapter {
     }
 
 
-    private fun validateAutoProfile(root: JSONObject) {
-        val outbounds = root.optJSONArray("outbounds")
-            ?: throw SubscriptionFeedException("Auto-профиль не содержит outbound-серверов")
-        val tags = buildSet {
-            for (index in 0 until outbounds.length()) {
-                outbounds.optJSONObject(index)?.optString("tag")
-                    ?.takeIf { it.isNotBlank() }
-                    ?.let(::add)
-            }
-        }
+    fun usesBalancer(config: String): Boolean = balancers(JSONObject(config))?.length()?.let { it > 0 } == true
 
-        // The provider chooses the strategy; Xray validates supported strategy types.
-        val balancers = root.optJSONObject("routing")?.optJSONArray("balancers") ?: return
+    private fun balancers(root: JSONObject): JSONArray? =
+        root.optJSONObject("routing")?.optJSONArray("balancers")
+
+    private fun validateBalancers(root: JSONObject) {
+        val balancers = balancers(root) ?: return
+        val outbounds = root.optJSONArray("outbounds")
+            ?: throw SubscriptionFeedException("Профиль с балансировкой не содержит выходов.")
+        val tags = (0 until outbounds.length()).mapNotNull { index ->
+            outbounds.optJSONObject(index)?.optString("tag")?.takeIf { it.isNotBlank() }
+        }.toSet()
 
         for (index in 0 until balancers.length()) {
             val balancer = balancers.optJSONObject(index) ?: continue
-            val selectors = balancer.optJSONArray("selector") ?: continue
-            val fallback = balancer.optString("fallbackTag").takeIf { it.isNotBlank() }
-            for (selectorIndex in 0 until selectors.length()) {
-                val prefix = selectors.optString(selectorIndex).takeIf { it.isNotBlank() } ?: continue
-                if (tags.none { it.startsWith(prefix) }) {
-                    // Xray keeps a balancer that matches nothing and sends that traffic
-                    // to fallbackTag. The PC client starts this profile; Android must too.
-                    // YouTubeBalancer selector "proxy-6" is that case when the injected
-                    // tags are not numbered exactly proxy-6.
-                    if (fallback != null && fallback in tags) continue
-                    throw SubscriptionFeedException(
-                        "Auto-профиль получен без injected outbound «$prefix…». Проверьте injectHosts в Paradise Backend.",
-                    )
+            val fallback = balancer.optString("fallbackTag")
+            if (fallback.isNotEmpty()) {
+                if (fallback !in tags) {
+                    throw SubscriptionFeedException("В профиле отсутствует резервный выход «$fallback».")
                 }
+                continue
             }
-            balancer.optString("fallbackTag")
-                .takeIf { it.isNotBlank() }
-                ?.let { fallback ->
-                    if (fallback !in tags) {
-                        throw SubscriptionFeedException(
-                            "В Auto-профиле отсутствует резервный outbound «$fallback». Проверьте emergency injectHost.",
-                        )
-                    }
-                }
+            val selectors = balancer.optJSONArray("selector") ?: continue
+            val matches = (0 until selectors.length()).any { entry ->
+                val prefix = selectors.opt(entry) as? String
+                prefix != null && tags.any { it.startsWith(prefix) }
+            }
+            if (!matches) {
+                throw SubscriptionFeedException("Ни один селектор балансировщика не совпадает с выходом профиля.")
+            }
         }
     }
 
