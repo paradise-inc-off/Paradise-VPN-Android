@@ -14,6 +14,8 @@
     <string name="vpn_xray_json_failed">Не удалось получить Xray JSON из Paradise Backend.</string>
     <string name="vpn_xray_config_failed">Xray не принял конфигурацию Paradise Backend. Обновите конфигурацию подписки и попробуйте снова.</string>
     <string name="vpn_xray_start_failed">Xray не смог запустить выбранную локацию. Обновите конфигурацию и попробуйте снова.</string>
+    <string name="vpn_no_network">Нет сети. Ожидаем подключения…</string>
+    <string name="vpn_no_route">Маршрут VPN недоступен. Проверяем повторно…</string>
     <string name="vpn_health_check_failed">VPN запустился, но сервер не подтвердил доступ в интернет. Paradise попробовал переподключиться.</string>
     <string name="vpn_generic_error">Не удалось подключить VPN</string>
     <string name="tile_connected">Подключено</string>

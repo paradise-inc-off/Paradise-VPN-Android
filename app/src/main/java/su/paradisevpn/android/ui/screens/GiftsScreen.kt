@@ -18,6 +18,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -40,7 +41,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import su.paradisevpn.android.ui.components.ParadiseOutlinedButton as OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -123,22 +126,7 @@ fun GiftsScreen(
         onRefresh()
     }
 
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp),
-    ) {
-        Spacer(Modifier.height(8.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onBack) {
-                Icon(AppIcons.ArrowBack, contentDescription = tr("Назад", "Back"))
-            }
-            Text(tr("Подарки", "Gifts"), style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
-        }
-
-        Spacer(Modifier.height(18.dp))
-
+    GiftsLayout(modifier, onBack) {
         // 3 Tabs
         val tabs = listOf(
             tr("Купить", "Buy"),
@@ -269,14 +257,6 @@ fun GiftsScreen(
                             }
                         }
                         Spacer(Modifier.height(16.dp))
-                    } else if (currentTariff != null) {
-                        Text(
-                            text = currentTariff.name,
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Spacer(Modifier.height(12.dp))
                     }
 
                     // Promo Group Badge
@@ -677,6 +657,36 @@ fun GiftsScreen(
 }
 
 @Composable
+private fun GiftsLayout(
+    modifier: Modifier,
+    onBack: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Scaffold(
+        modifier = modifier,
+        topBar = {
+            TopAppBar(
+                title = { Text(tr("Подарки", "Gifts"), fontWeight = FontWeight.Bold) },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(AppIcons.ArrowBack, contentDescription = tr("Назад", "Back"))
+                    }
+                },
+            )
+        },
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp, vertical = 8.dp),
+            content = content,
+        )
+    }
+}
+
+@Composable
 private fun GiftItemCard(
     gift: ParadiseGiftItem,
     onCopy: (() -> Unit)?,
@@ -696,7 +706,7 @@ private fun GiftItemCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = gift.tariffName ?: tr("Подписка", "Subscription"),
+                    text = tr("Подарочная подписка", "Gift subscription"),
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                 )

@@ -109,7 +109,9 @@ object XrayTunConfigAdapter {
         root.put("stats", JSONObject())
 
         if (domainRoutingEnabled && domainRoutingRules.isNotEmpty()) {
+            enableDomainDetection(tunInbound)
             applyDomainRouting(
+                inbound = tunInbound.getString("tag"),
                 root = root,
                 isWhitelist = domainRoutingWhitelist,
                 domains = domainRoutingRules,
@@ -206,15 +208,7 @@ object XrayTunConfigAdapter {
             }?.getString("tag") ?: return
         }
 
-        val sniffing = tunInbound.optJSONObject("sniffing") ?: JSONObject()
-        if (!sniffing.optBoolean("enabled")) {
-            sniffing.put("enabled", true)
-                .put("destOverride", JSONArray(listOf("http", "tls", "quic")))
-                .put("metadataOnly", false)
-                .put("routeOnly", true)
-            tunInbound.put("sniffing", sniffing)
-        }
-
+        enableDomainDetection(tunInbound)
         root.put("routing", routing)
         val existingRules = routing.optJSONArray("rules") ?: JSONArray()
         val rules = JSONArray().put(
@@ -228,7 +222,19 @@ object XrayTunConfigAdapter {
         routing.put("rules", rules)
     }
 
+    private fun enableDomainDetection(inbound: JSONObject) {
+        val sniffing = inbound.optJSONObject("sniffing") ?: JSONObject()
+        val overrides = sniffing.optJSONArray("destOverride") ?: JSONArray()
+        for (protocol in listOf("http", "tls", "quic")) {
+            if ((0 until overrides.length()).none { overrides.optString(it) == protocol }) overrides.put(protocol)
+        }
+        if (!sniffing.optBoolean("enabled")) sniffing.put("routeOnly", true)
+        sniffing.put("enabled", true).put("metadataOnly", false).put("destOverride", overrides)
+        inbound.put("sniffing", sniffing)
+    }
+
     private fun applyDomainRouting(
+        inbound: String,
         root: JSONObject,
         isWhitelist: Boolean,
         domains: Set<String>,
@@ -261,46 +267,80 @@ object XrayTunConfigAdapter {
         val balancers = routing.optJSONArray("balancers")
         val balancerTag = balancers?.optJSONObject(0)?.optString("tag")?.takeIf { it.isNotBlank() }
 
-        val domainArray = JSONArray()
-        for (domain in domains) {
-            val cleaned = domain.trim().lowercase(Locale.ROOT).trimEnd('.')
-            if (cleaned.isNotBlank()) {
-                domainArray.put("domain:$cleaned")
-            }
+        val selected = domains.map { it.trim().lowercase(Locale.ROOT).trimEnd('.') }
+            .filter { it.isNotBlank() }.distinct()
+        if (selected.isEmpty()) return
+        val entries = (0 until existingRules.length()).map { existingRules.getJSONObject(it) }
+        val serviceTags = (0 until outbounds.length()).map { outbounds.getJSONObject(it) }
+            .filter { it.optString("protocol") in setOf("dns", "blackhole") }
+            .map { it.optString("tag") }.filter(String::isNotBlank).toSet()
+        val dnsTag = root.optJSONObject("dns")?.optString("tag").orEmpty()
+        val (protected, routes) = entries.partition { rule ->
+            val tags = rule.optJSONArray("inboundTag")
+            rule.optString("outboundTag") in serviceTags ||
+                (dnsTag.isNotBlank() && tags != null && (0 until tags.length()).any { tags.optString(it) == dnsTag })
         }
 
-        val newRules = JSONArray()
+        // Only override the Android TUN. Internal DNS, observatory and core.Dial
+        // must continue to see the provider's original outbound policy.
+        fun tunRule() = JSONObject().put("type", "field").put("inboundTag", JSONArray().put(inbound))
+        val rules = JSONArray()
+        protected.forEach { rules.put(it) }
+        val selection = tunRule().put("domain", JSONArray(selected.map { "domain:$it" }))
         if (isWhitelist) {
-            val proxyRule = JSONObject()
-                .put("type", "field")
-                .put("domain", domainArray)
-            if (balancerTag != null) {
-                proxyRule.put("balancerTag", balancerTag)
-            } else if (firstProxyTag != null) {
-                proxyRule.put("outboundTag", firstProxyTag)
+            // Intersect special provider routes (e.g. Gemini) with the user's list.
+            // Copying the entire Google rule would also proxy unselected sites.
+            for (route in routes) {
+                val matchers = route.optJSONArray("domain") ?: continue
+                if (route.optString("balancerTag").isBlank() || route.has("inboundTag")) continue
+                val matched = intersectDomains(selected, matchers)
+                if (matched.isNotEmpty()) {
+                    rules.put(JSONObject(route.toString()).apply {
+                        remove("ruleTag")
+                        put("inboundTag", JSONArray().put(inbound))
+                        put("domain", JSONArray(matched))
+                    })
+                }
             }
-            newRules.put(proxyRule)
-
-            newRules.put(
-                JSONObject()
-                    .put("type", "field")
-                    .put("network", "tcp,udp")
-                    .put("outboundTag", directTag),
-            )
+            val default = routes.lastOrNull { rule ->
+                rule.optString("network") in setOf("tcp,udp", "udp,tcp") &&
+                    !rule.has("inboundTag") && !rule.has("domain") && !rule.has("ip") && !rule.has("port") &&
+                    !rule.has("protocol") && rule.optString("outboundTag") != directTag
+            }
+            val defaultBalancer = default?.optString("balancerTag")?.takeIf(String::isNotBlank)
+            val defaultProxy = default?.optString("outboundTag")?.takeIf(String::isNotBlank)
+            when {
+                defaultBalancer != null -> selection.put("balancerTag", defaultBalancer)
+                defaultProxy != null -> selection.put("outboundTag", defaultProxy)
+                balancerTag != null -> selection.put("balancerTag", balancerTag)
+                firstProxyTag != null -> selection.put("outboundTag", firstProxyTag)
+                else -> throw SubscriptionFeedException("No proxy route in subscription profile")
+            }
+            rules.put(selection)
+            rules.put(tunRule().put("network", "tcp,udp").put("outboundTag", directTag))
         } else {
-            val bypassRule = JSONObject()
-                .put("type", "field")
-                .put("domain", domainArray)
-                .put("outboundTag", directTag)
-            newRules.put(bypassRule)
-
-            for (i in 0 until existingRules.length()) {
-                newRules.put(existingRules.get(i))
-            }
+            rules.put(selection.put("outboundTag", directTag))
         }
-        routing.put("rules", newRules)
+        routes.forEach { rules.put(it) }
+        routing.put("rules", rules)
     }
 
+    private fun intersectDomains(selected: List<String>, matchers: JSONArray): Set<String> = buildSet {
+        fun String.within(parent: String) = this == parent || endsWith(".$parent")
+        for (i in 0 until matchers.length()) {
+            val matcher = matchers.getString(i).lowercase(Locale.ROOT)
+            val domain = matcher.substringAfter(':')
+            for (site in selected) {
+                when (matcher.substringBefore(':')) {
+                    "full" -> if (domain.within(site)) add(matcher)
+                    "domain" -> when {
+                        domain.within(site) -> add(matcher)
+                        site.within(domain) -> add("domain:$site")
+                    }
+                }
+            }
+        }
+    }
 
     fun usesBalancer(config: String): Boolean = balancers(JSONObject(config))?.length()?.let { it > 0 } == true
 
@@ -351,7 +391,7 @@ object XrayTunConfigAdapter {
             profiles.firstOrNull { normalize(it.name) == "auto" }?.let { return it }
             // Some Paradise Backend templates do not expose a human-readable profile name.
             // A profile with a balancer is still the Auto profile.
-            profiles.firstOrNull(::containsBalancer)?.let { return it }
+            profiles.firstOrNull { it.hasBalancer }?.let { return it }
             throw SubscriptionFeedException(
                 "В Xray JSON не найден профиль Auto. Проверьте виртуальный хост Auto и Xray JSON template в Paradise Backend.",
             )
@@ -360,43 +400,41 @@ object XrayTunConfigAdapter {
         val address = selectedAddress?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotBlank() }
 
         val manualProfiles = profiles.filter { !it.isAuto }
-        manualProfiles.firstOrNull { normalize(it.name) == normalize(selectedName) }
-            ?.let { return it }
-        if (address != null) {
-            manualProfiles.firstOrNull { profile ->
-                val outbounds = JSONObject(profile.rawConfig).optJSONArray("outbounds")
-                (0 until (outbounds?.length() ?: 0)).any { index ->
-                    val endpoint = outbounds?.optJSONObject(index)?.let(::outboundEndpoint)
-                    endpoint != null && endpoint.first == address &&
-                        (selectedPort == null || endpoint.second == selectedPort)
-                }
-            }?.let { return it }
-        }
-        manualProfiles.firstOrNull { normalize(it.name) == normalize(selectedName) }
-            ?.let { return it }
+        val name = normalize(selectedName)
+        fun matchingName(candidates: List<ParadiseXrayProfile>) =
+            candidates.singleOrNull { name.isNotEmpty() && normalize(it.name) == name }
 
+        if (address != null) {
+            val matches = manualProfiles.filter { profile ->
+                endpoints(profile).any { (host, port) ->
+                    host == address && (selectedPort == null || port == selectedPort)
+                }
+            }
+            matches.singleOrNull()?.let { return it }
+            matchingName(matches)?.let { return it }
+            if (matches.isNotEmpty()) throw SubscriptionFeedException("Ambiguous server endpoint: $selectedName")
+        }
+        matchingName(manualProfiles)?.let { return it }
         throw SubscriptionFeedException(
             "Paradise Backend не выдал Xray JSON для «$selectedName». Проверьте Xray JSON Response Rule/Template.",
         )
     }
 
-    private fun containsBalancer(profile: ParadiseXrayProfile): Boolean = runCatching {
-        val root = JSONObject(profile.rawConfig)
-        (root.optJSONObject("routing")?.optJSONArray("balancers")?.length() ?: 0) > 0
-    }.getOrDefault(false)
-
-    private fun outboundEndpoint(outbound: JSONObject): Pair<String, Int?>? {
-        val settings = outbound.optJSONObject("settings") ?: return null
-        val vnext = settings.optJSONArray("vnext")?.optJSONObject(0)
-        val server = settings.optJSONArray("servers")?.optJSONObject(0)
-        val address = vnext?.optString("address")?.takeIf { it.isNotBlank() }
-            ?: server?.optString("address")?.takeIf { it.isNotBlank() }
-            ?: return null
-        val port = vnext?.optInt("port")?.takeIf { it > 0 }
-            ?: server?.optInt("port")?.takeIf { it > 0 }
-        return address.lowercase(Locale.US) to port
+    private fun endpoints(profile: ParadiseXrayProfile): List<Pair<String, Int?>> = buildList {
+        val outbounds = JSONObject(profile.rawConfig).optJSONArray("outbounds") ?: return@buildList
+        fun append(endpoint: JSONObject) {
+            val host = endpoint.optString("address").trim().lowercase(Locale.US)
+            if (host.isNotBlank()) add(host to endpoint.optInt("port").takeIf { it > 0 })
+        }
+        for (i in 0 until outbounds.length()) {
+            val settings = outbounds.optJSONObject(i)?.optJSONObject("settings") ?: continue
+            append(settings)
+            for (key in listOf("vnext", "servers")) {
+                val entries = settings.optJSONArray(key) ?: continue
+                for (j in 0 until entries.length()) entries.optJSONObject(j)?.let(::append)
+            }
+        }
     }
-
 
     private fun normalize(value: String): String = value
         .lowercase(Locale.ROOT)

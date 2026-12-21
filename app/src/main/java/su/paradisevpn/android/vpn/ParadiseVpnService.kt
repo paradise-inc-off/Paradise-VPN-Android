@@ -23,6 +23,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -37,7 +40,6 @@ import su.paradisevpn.android.R
 import su.paradisevpn.android.data.SecureTokenStore
 import su.paradisevpn.android.data.BackendSubscriptionClient
 import su.paradisevpn.android.data.SubscriptionConfigCache
-import su.paradisevpn.android.data.SubscriptionRefreshSettings
 import su.paradisevpn.android.util.localizedString
 import su.paradisevpn.android.util.appLocale
 import java.io.IOException
@@ -45,8 +47,6 @@ import java.security.MessageDigest
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Real Android VPN service backed by Xray-core's native TUN inbound.
@@ -56,10 +56,9 @@ import java.util.concurrent.atomic.AtomicInteger
  * the underlying network and cannot loop back into the TUN interface.
  */
 class ParadiseVpnService : VpnService() {
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val subscriptionClient by lazy { BackendSubscriptionClient(applicationContext) }
     private val configCache by lazy { SubscriptionConfigCache(applicationContext) }
-    private val refreshSettings by lazy { SubscriptionRefreshSettings(applicationContext) }
     private val connectionStore by lazy { VpnConnectionStore(applicationContext) }
     private val statsStore by lazy { su.paradisevpn.android.data.VpnStatsStore(applicationContext) }
     private val connectivityManager by lazy { getSystemService(ConnectivityManager::class.java) }
@@ -70,27 +69,21 @@ class ParadiseVpnService : VpnService() {
     @Volatile
     private var vpnInterface: ParcelFileDescriptor? = null
 
+    // Commands and status publication are confined to Main. Each job owns the
+    // native resources until its finally block completes, even after cancellation.
     private var connectJob: Job? = null
     private var reconnectJob: Job? = null
-    private var healthJob: Job? = null
-    private val tunnelGeneration = AtomicInteger()
-    private var healthRestarts = 0
-    private var healthWindowStart = 0L
-    private var activeProfileName: String? = null
-    private var sessionConnectedStartTime: Long = 0L
+    @Volatile private var activeProfileName: String? = null
+    @Volatile private var sessionConnectedStartTime: Long = 0L
 
     @Volatile
     private var activeRequest: VpnConnectionRequest? = null
 
     private val networkLock = Any()
     private var underlyingNetwork: Network? = null
-    private var tunBoundNetwork: Network? = null
-    private var appliedUnderlying: List<Network>? = null
-    @Volatile
-    private var underlyingNetworkWasLost = false
+    @Volatile private var tunBoundNetwork: Network? = null
+    @Volatile private var appliedUnderlying: List<Network>? = null
     private var networkCallbackRegistered = false
-    private val networkUpdateInProgress = AtomicBoolean(false)
-    private val networkUpdateQueued = AtomicBoolean(false)
 
     // Tracks physical networks only. The default-network callback follows the VPN
     // itself once the tunnel is up, so a Wi-Fi or mobile radio turned on afterwards
@@ -114,6 +107,13 @@ class ParadiseVpnService : VpnService() {
         // Android application context before Xray-core tries to open them.
         Seq.setContext(applicationContext)
         registerUnderlyingNetworkCallback()
+        serviceScope.launch {
+            SubscriptionConfigCache.changes.collect {
+                val request = activeRequest ?: return@collect
+                val binding = withContext(Dispatchers.IO) { configCache.binding() }
+                if (activeRequest === request && binding?.key != request.feedKey) requestDisconnect()
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -127,6 +127,8 @@ class ParadiseVpnService : VpnService() {
             else -> connectionStore.load()
         }
         if (request == null) {
+            cancelCommands()
+            connectionStore.clear()
             ParadiseVpnRuntime.error(str(R.string.vpn_missing_parameters))
             ParadiseVpnTileService.requestUpdate(this)
             stopSelf()
@@ -138,218 +140,168 @@ class ParadiseVpnService : VpnService() {
         return START_STICKY
     }
 
-    private fun connect(request: VpnConnectionRequest, reconnecting: Boolean = false, attempt: Int = 0) {
-        val generation = tunnelGeneration.incrementAndGet()
-        if (!reconnecting) {
-            healthRestarts = 0
-            healthWindowStart = System.currentTimeMillis()
-        }
+    private fun cancelCommands() {
+        activeRequest = null
+        reconnectJob?.cancel()
+        reconnectJob = null
         connectJob?.cancel()
+    }
+
+    private fun connect(request: VpnConnectionRequest, reconnecting: Boolean = false) {
+        cancelCommands()
+        activeRequest = request
         connectJob = serviceScope.launch {
-            activeRequest = request
-            ParadiseVpnRuntime.connecting(request.displayName, reconnecting)
-            ParadiseVpnTileService.requestUpdate(this@ParadiseVpnService)
-            activeProfileName = request.displayName
-            updateNotification(request.displayName, connecting = true)
-
-            var startedController: CoreController? = null
-            var startedTun: ParcelFileDescriptor? = null
-            try {
-                val tokenStore = SecureTokenStore(applicationContext)
-                val sessionGeneration = tokenStore.generation()
-                cleanupTunnel(updateState = false)
-
-                // This request uses the same x-hwid as the post-login subscription
-                // refresh, so Paradise Backend sees one stable Android device, not a new
-                // device per connection.
-                check(tokenStore.withGeneration(sessionGeneration) {
-                    tokenStore.hasSession() && configCache.subscriptionUrl == request.subscriptionUrl
-                } == true) { "VPN subscription is no longer active" }
-                val cacheAge = System.currentTimeMillis() - refreshSettings.lastRefreshMillis
-                val cacheMaxAge = refreshSettings.intervalHours
-                    .takeIf { it > 0L }
-                    ?.let { it * 60L * 60L * 1000L }
-                    ?: (12L * 60L * 60L * 1000L)
-                val cachedProfiles = configCache.loadProfiles()
-                val profiles = if (cachedProfiles.isNotEmpty() && cacheAge in 0..cacheMaxAge) {
-                    cachedProfiles
-                } else {
-                    runCatching {
-                        subscriptionClient.loadXrayProfiles(request.subscriptionUrl).also { fresh ->
-                            tokenStore.withGeneration(sessionGeneration) {
-                                if (configCache.subscriptionUrl == request.subscriptionUrl) {
-                                    configCache.saveProfiles(fresh)
-                                    refreshSettings.markRefreshed()
-                                }
-                            }
+            var attempt = 0
+            while (isActive) {
+                showConnecting(request.displayName, reconnecting || attempt > 0)
+                try {
+                    ownership.run(release = {
+                        withContext(Dispatchers.IO) { cleanupTunnel() }
+                    }) {
+                        withContext(Dispatchers.IO) {
+                            runTunnel(request) { attempt = 0 }
                         }
-                    }.getOrElse { error ->
-                        if (cachedProfiles.isNotEmpty()) {
-                            debugLog("Could not fetch fresh profiles, using cached profiles: ${error.message}")
-                            cachedProfiles
-                        } else throw error
                     }
-                }
-                check(tokenStore.withGeneration(sessionGeneration) {
-                    configCache.subscriptionUrl == request.subscriptionUrl
-                } == true) { "VPN subscription is no longer active" }
-                val profile = XrayTunConfigAdapter.chooseProfile(
-                    profiles = profiles,
-                    auto = request.auto,
-                    selectedName = request.displayName,
-                    selectedAddress = request.address,
-                    selectedPort = request.port,
-                )
-                activeProfileName = profile.name
-                debugLog("Selected ${if (request.auto) "Auto" else "manual"} route: ${profile.name}")
-
-                val domainRoutingPrefs = su.paradisevpn.android.data.DomainRoutingPreferences(applicationContext)
-                val finalConfig = XrayTunConfigAdapter.prepare(
-                    profile = profile,
-                    mtu = MTU,
-                    domainRoutingEnabled = domainRoutingPrefs.isEnabled,
-                    domainRoutingWhitelist = domainRoutingPrefs.isWhitelist,
-                    domainRoutingRules = domainRoutingPrefs.selectedDomains,
-                    blockAdsAndTrackers = domainRoutingPrefs.blockAdsAndTrackers,
-                    fragmentation = su.paradisevpn.android.data.FragmentationPreferences(applicationContext).options,
-                )
-                val tun = establishTun(profile.name, finalConfig)
-                    ?: throw IllegalStateException(str(R.string.vpn_tun_failed))
-                startedTun = tun
-                vpnInterface = tun
-
-                val hwid = subscriptionClient.deviceHwid()
-                val xrayAssetDir = try {
-                    XrayGeoAssets.ensureInstalled(this@ParadiseVpnService)
-                } catch (assetError: Throwable) {
-                    if (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {
-                        Log.e(TAG, "Xray geodata install failed", assetError)
-                    }
-                    throw IllegalStateException(str(R.string.vpn_geo_assets_failed), assetError)
-                }
-                Libv2ray.initCoreEnv(xrayAssetDir.absolutePath, xudpBaseKey(hwid))
-
-                val callback = object : CoreCallbackHandler {
-                    override fun startup(): Long {
-                        debugLog("Xray core startup callback")
-                        return 0L
-                    }
-
-                    override fun shutdown(): Long {
-                        debugLog("Xray core shutdown callback")
-                        return 0L
-                    }
-
-                    override fun onEmitStatus(code: Long, status: String?): Long {
-                        debugLog("Xray[$code]: ${status.orEmpty().take(MAX_DEBUG_STATUS_LENGTH)}")
-                        return 0L
-                    }
-                }
-
-                val controller = Libv2ray.newCoreController(callback)
-                startedController = controller
-                coreController = controller
-                check(tokenStore.withGeneration(sessionGeneration) {
-                    configCache.subscriptionUrl == request.subscriptionUrl
-                } == true) { "VPN subscription is no longer active" }
-                controller.startLoop(finalConfig, tun.fd)
-                onPhysicalNetworkChanged()
-
-                // Routed through the running core. A hung probe must not sit on the connect
-                // path for the library's full retry window.
-                // The core and TUN are ready. Probe asynchronously in the health watcher;
-                // an unreachable probe URL must not add eight seconds to every start.
-                val latencyMs: Long? = null
-
-                reconnectJob?.cancel()
-                reconnectJob = null
-                ensureActive()
-                if (tunnelGeneration.get() != generation) {
-                    releaseIfOwned(controller, tun)
                     return@launch
-                }
-                sessionConnectedStartTime = System.currentTimeMillis()
-                TrafficStatsCollector.start()
-                ParadiseVpnRuntime.connected(profile.name, latencyMs)
-                val latestNetwork = synchronized(networkLock) { underlyingNetwork }
-                if (latestNetwork != null && latestNetwork != tunBoundNetwork) {
-                    scheduleNetworkRebuild(latestNetwork)
-                }
-                startTunnelWatch(request, generation, XrayTunConfigAdapter.usesBalancer(finalConfig))
-                ParadiseVpnTileService.requestUpdate(this@ParadiseVpnService)
-                updateNotification(profile.name, connecting = false)
-                debugLog("VPN connected using ${profile.name}; delay=${latencyMs}ms")
-            } catch (cancelled: CancellationException) {
-                if (tunnelGeneration.get() == generation) {
-                    cleanupTunnel(updateState = false)
-                } else {
-                    releaseIfOwned(startedController, startedTun)
-                }
-                throw cancelled
-            } catch (error: Throwable) {
-                logConnectionFailure(error)
-                cleanupTunnel(updateState = false)
-                if (connectionStore.load() != null && attempt < MAX_RECONNECT_ATTEMPTS && isTransient(error)) {
-                    scheduleRetry(request, attempt + 1)
-                } else {
-                    connectionStore.clear()
-                    activeRequest = null
-                    val message = readableVpnError(error)
-                    ParadiseVpnRuntime.error(message, activeProfileName ?: request.displayName)
-                    ParadiseVpnTileService.requestUpdate(this@ParadiseVpnService)
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    // A blocking native call may fail after a newer command cancelled us.
+                    ensureActive()
+                    if (activeRequest !== request) return@launch
+                    logConnectionFailure(error)
+                    if (attempt < MAX_RECONNECT_ATTEMPTS && isTransient(error) && connectionStore.load() == request) {
+                        showConnecting(request.displayName, true)
+                        val pause = RECONNECT_BASE_DELAY_MS * (1L shl attempt)
+                        attempt++
+                        delay(pause)
+                    } else {
+                        reconnectJob?.cancel()
+                        activeRequest = null
+                        connectionStore.clear()
+                        ParadiseVpnRuntime.error(readableVpnError(error), request.displayName)
+                        ParadiseVpnTileService.requestUpdate(this@ParadiseVpnService)
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf()
+                        return@launch
+                    }
                 }
             }
         }
     }
 
-    private fun scheduleRetry(request: VpnConnectionRequest, attempt: Int) {
-        ParadiseVpnRuntime.connecting(request.displayName, reconnecting = true)
+    private fun showConnecting(profile: String, reconnecting: Boolean, detail: String? = null) {
+        ParadiseVpnRuntime.connecting(profile, reconnecting, detail)
         ParadiseVpnTileService.requestUpdate(this)
-        updateNotification(request.displayName, connecting = true)
-        reconnectJob?.cancel()
-        reconnectJob = serviceScope.launch {
-            delay(RECONNECT_BASE_DELAY_MS * (1L shl (attempt - 1)))
-            if (connectionStore.load() != null) connect(request, reconnecting = true, attempt = attempt)
+        updateNotification(profile, connecting = true)
+    }
+
+    private suspend fun runTunnel(request: VpnConnectionRequest, onVerified: () -> Unit) {
+        val tokenStore = SecureTokenStore(applicationContext)
+        val sessionGeneration = tokenStore.generation()
+        fun requireBinding() = configCache.binding()?.takeIf {
+            it.key == request.feedKey && it.url == request.subscriptionUrl &&
+                tokenStore.generation() == sessionGeneration && tokenStore.hasSession()
+        } ?: error(str(R.string.quick_no_subscription))
+
+        val binding = requireBinding()
+        // With a valid snapshot the TUN can stay up while waiting for an uplink.
+        if (listPhysicalNetworks().isEmpty() && configCache.snapshot(binding) == null) {
+            withContext(Dispatchers.Main.immediate) {
+                showConnecting(request.displayName, false, str(R.string.vpn_no_network))
+            }
+            while (listPhysicalNetworks().isEmpty()) delay(1_000)
+            requireBinding()
+            withContext(Dispatchers.Main.immediate) { showConnecting(request.displayName, true) }
         }
+        val profiles = configCache.refresh(binding, subscriptionClient, forConnection = true).profiles
+        currentCoroutineContext().ensureActive()
+        requireBinding()
+        val profile = XrayTunConfigAdapter.chooseProfile(
+            profiles = profiles,
+            auto = request.auto,
+            selectedName = request.displayName,
+            selectedAddress = request.address,
+            selectedPort = request.port,
+        )
+        activeProfileName = profile.name
+        debugLog("Selected ${if (request.auto) "Auto" else "manual"} route: ${profile.name}")
+
+        val domainRoutingPrefs = su.paradisevpn.android.data.DomainRoutingPreferences(applicationContext)
+        val finalConfig = XrayTunConfigAdapter.prepare(
+            profile = profile,
+            mtu = MTU,
+            domainRoutingEnabled = domainRoutingPrefs.isEnabled,
+            domainRoutingWhitelist = domainRoutingPrefs.isWhitelist,
+            domainRoutingRules = domainRoutingPrefs.selectedDomains,
+            blockAdsAndTrackers = domainRoutingPrefs.blockAdsAndTrackers,
+            fragmentation = su.paradisevpn.android.data.FragmentationPreferences(applicationContext).options,
+        )
+        currentCoroutineContext().ensureActive()
+        val tun = establishTun(profile.name, finalConfig)
+            ?: throw IllegalStateException(str(R.string.vpn_tun_failed))
+        vpnInterface = tun
+
+        val hwid = subscriptionClient.deviceHwid()
+        val xrayAssetDir = try {
+            XrayGeoAssets.ensureInstalled(this@ParadiseVpnService)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (assetError: Throwable) {
+            if (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+                Log.e(TAG, "Xray geodata install failed", assetError)
+            }
+            throw IllegalStateException(str(R.string.vpn_geo_assets_failed), assetError)
+        }
+        currentCoroutineContext().ensureActive()
+        Libv2ray.initCoreEnv(xrayAssetDir.absolutePath, xudpBaseKey(hwid))
+
+        val callback = object : CoreCallbackHandler {
+            override fun startup(): Long {
+                debugLog("Xray core startup callback")
+                return 0L
+            }
+
+            override fun shutdown(): Long {
+                debugLog("Xray core shutdown callback")
+                return 0L
+            }
+
+            override fun onEmitStatus(code: Long, status: String?): Long {
+                debugLog("Xray[$code]: ${status.orEmpty().take(MAX_DEBUG_STATUS_LENGTH)}")
+                return 0L
+            }
+        }
+
+        val controller = Libv2ray.newCoreController(callback)
+        coreController = controller
+        requireBinding()
+        currentCoroutineContext().ensureActive()
+        controller.startLoop(finalConfig, tun.fd)
+        watchTunnel(request, controller, profile.name, onVerified)
     }
 
     private fun onPhysicalNetworkChanged() {
-        if (!networkUpdateInProgress.compareAndSet(false, true)) {
-            networkUpdateQueued.set(true)
-            return
-        }
-        try {
-            applyPhysicalNetworkChange()
-        } finally {
-            networkUpdateInProgress.set(false)
-        }
-        if (networkUpdateQueued.compareAndSet(true, false)) {
-            serviceScope.launch { onPhysicalNetworkChanged() }
-        }
+        serviceScope.launch { applyPhysicalNetworkChange() }
     }
 
     private fun applyPhysicalNetworkChange() {
+        if (activeRequest == null) return
         val networks = listPhysicalNetworks()
         val previous = synchronized(networkLock) { underlyingNetwork }
         val preferred = preferredPhysicalNetwork(networks, previous)
         synchronized(networkLock) {
             underlyingNetwork = preferred
-            if (preferred != null) {
-                underlyingNetworkWasLost = false
-            } else if (
-                previous != null &&
-                ParadiseVpnRuntime.state.value.phase == VpnPhase.CONNECTED
-            ) {
-                underlyingNetworkWasLost = true
-            }
         }
-        if (preferred != previous) {
-            if (preferred != null) {
-                runCatching { connectivityManager.bindProcessToNetwork(preferred) }
-            } else if (networks.isEmpty()) {
-                runCatching { connectivityManager.bindProcessToNetwork(null) }
+        val request = activeRequest
+        if (preferred != previous && vpnInterface != null && request != null) {
+            runCatching { connectivityManager.bindProcessToNetwork(preferred) }
+            if (preferred == null) {
+                reconnectJob?.cancel()
+                reconnectJob = null
+                tunBoundNetwork = null
+                finishSession()
+                showConnecting(activeProfileName ?: request.displayName, true, str(R.string.vpn_no_network))
             }
         }
         publishUnderlyingNetworks(orderedNetworks(networks, preferred))
@@ -370,20 +322,14 @@ class ParadiseVpnService : VpnService() {
     }
 
     private fun scheduleNetworkRebuild(preferred: Network) {
-        if (ParadiseVpnRuntime.state.value.phase != VpnPhase.CONNECTED) return
-        val request = activeRequest ?: connectionStore.load() ?: return
+        if (vpnInterface == null || preferred == tunBoundNetwork) return
+        val request = activeRequest ?: return
         reconnectJob?.cancel()
         reconnectJob = serviceScope.launch {
             delay(NETWORK_SETTLE_DELAY_MS)
-            val stillPreferred = synchronized(networkLock) { underlyingNetwork == preferred }
-            if (
-                stillPreferred &&
-                connectionStore.load() != null &&
-                ParadiseVpnRuntime.state.value.phase == VpnPhase.CONNECTED
-            ) {
-                debugLog("Rebuilding tunnel on the new underlying network")
-                connect(request, reconnecting = true)
-            }
+            if (activeRequest === request && vpnInterface != null &&
+                synchronized(networkLock) { underlyingNetwork == preferred } && connectionStore.load() == request
+            ) connect(request, reconnecting = true)
         }
     }
 
@@ -526,57 +472,65 @@ class ParadiseVpnService : VpnService() {
         return builder.establish()
     }
 
-    /** Stops only the tunnel this attempt started, so a newer reconnect is left running. */
-    private fun releaseIfOwned(controller: CoreController?, tun: ParcelFileDescriptor?) {
-        if (controller != null && coreController === controller) {
-            runCatching { controller.stopLoop() }
-            coreController = null
-        }
-        if (tun != null && vpnInterface === tun) {
-            runCatching { tun.close() }
-            vpnInterface = null
-        }
-    }
-
-    private fun startTunnelWatch(request: VpnConnectionRequest, generation: Int, usesBalancer: Boolean) {
-        if (tunnelGeneration.get() != generation) return
-        healthJob?.cancel()
-        healthJob = serviceScope.launch {
-            var failures = 0
-            delay(HEALTH_GRACE_MS)
-            while (isActive && tunnelGeneration.get() == generation) {
-                if (ParadiseVpnRuntime.state.value.phase != VpnPhase.CONNECTED) return@launch
-                if (connectionStore.load() == null) return@launch
-                onPhysicalNetworkChanged()
-                if (underlyingNetworkWasLost || reconnectJob?.isActive == true) {
-                    failures = 0
-                    delay(HEALTH_INTERVAL_MS)
-                    continue
+    private suspend fun watchTunnel(
+        request: VpnConnectionRequest,
+        controller: CoreController,
+        profile: String,
+        onVerified: () -> Unit,
+    ) {
+        var failures = 0
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            check(configCache.binding()?.key == request.feedKey) { str(R.string.quick_no_subscription) }
+            val network = withContext(Dispatchers.Main.immediate) {
+                applyPhysicalNetworkChange()
+                val current = synchronized(networkLock) { underlyingNetwork }
+                if (current == null && ParadiseVpnRuntime.state.value.detail == null) {
+                    showConnecting(profile, true, str(R.string.vpn_no_network))
                 }
-                val controller = coreController
-                // A failed HTTP destination says nothing about the other provider routes.
-                val healthy = controller != null && controller.isRunning &&
-                    (usesBalancer || measureTunnelDelay(controller) >= 0L)
-                if (tunnelGeneration.get() != generation) return@launch
-                if (healthy) {
-                    failures = 0
-                } else {
-                    failures++
-                    debugLog("Tunnel health check failed ($failures)")
-                    if (failures >= HEALTH_FAILURES_BEFORE_RESTART && allowHealthRestart()) {
-                        debugLog("Rebuilding stalled tunnel")
-                        connect(request, reconnecting = true)
-                        return@launch
-                    }
-                }
-                delay(HEALTH_INTERVAL_MS)
+                current
             }
+            if (network == null || network != tunBoundNetwork) {
+                if (network != null) withContext(Dispatchers.Main.immediate) {
+                    if (reconnectJob?.isActive != true) scheduleNetworkRebuild(network)
+                }
+                failures = 0
+                delay(1_000)
+                continue
+            }
+            if (!controller.isRunning) throw TunnelHealthException()
+            val latency = probeRoute { url -> runInterruptible { measureTunnelDelay(controller, url) } }
+            currentCoroutineContext().ensureActive()
+            check(configCache.binding()?.key == request.feedKey) { str(R.string.quick_no_subscription) }
+            withContext(Dispatchers.Main.immediate) {
+                applyPhysicalNetworkChange()
+                if (network != synchronized(networkLock) { underlyingNetwork } || activeRequest !== request) {
+                    failures = 0
+                    return@withContext
+                }
+                if (latency != null && controller.isRunning) {
+                    failures = 0
+                    if (sessionConnectedStartTime == 0L) {
+                        onVerified()
+                        sessionConnectedStartTime = System.currentTimeMillis()
+                        TrafficStatsCollector.start()
+                        ParadiseVpnRuntime.connected(profile, latency)
+                        ParadiseVpnTileService.requestUpdate(this@ParadiseVpnService)
+                        updateNotification(profile, connecting = false)
+                    }
+                } else {
+                    finishSession()
+                    showConnecting(profile, true, str(R.string.vpn_no_route))
+                    if (++failures >= HEALTH_FAILURES_BEFORE_RESTART) throw TunnelHealthException()
+                }
+            }
+            delay(if (latency == null || sessionConnectedStartTime == 0L) 2_000L else HEALTH_INTERVAL_MS)
         }
     }
 
-    private fun measureTunnelDelay(controller: CoreController): Long {
+    private fun measureTunnelDelay(controller: CoreController, url: String): Long {
         val task = FutureTask {
-            runCatching { controller.measureDelay(HEALTH_CHECK_URL) }.getOrDefault(-1L)
+            runCatching { controller.measureDelay(url) }.getOrDefault(-1L)
         }
         val thread = Thread(task, "paradise-health")
         thread.isDaemon = true
@@ -584,6 +538,9 @@ class ParadiseVpnService : VpnService() {
         return try {
             val delayMs = task.get(HEALTH_PROBE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             if (delayMs >= 0L) delayMs else -1L
+        } catch (interrupted: InterruptedException) {
+            task.cancel(true)
+            throw interrupted
         } catch (_: TimeoutException) {
             task.cancel(true)
             -1L
@@ -593,58 +550,43 @@ class ParadiseVpnService : VpnService() {
         }
     }
 
-    private fun allowHealthRestart(): Boolean {
-        val now = System.currentTimeMillis()
-        if (now - healthWindowStart > HEALTH_RESTART_WINDOW_MS) {
-            healthWindowStart = now
-            healthRestarts = 0
-        }
-        if (healthRestarts >= MAX_HEALTH_RESTARTS) return false
-        healthRestarts++
-        return true
-    }
-
     private fun requestDisconnect() {
+        cancelCommands()
         connectionStore.clear()
-        activeRequest = null
-        reconnectJob?.cancel()
-        reconnectJob = null
-        if (ParadiseVpnRuntime.state.value.phase == VpnPhase.DISCONNECTED) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-            return
-        }
         ParadiseVpnRuntime.disconnecting()
         ParadiseVpnTileService.requestUpdate(this)
-        connectJob?.cancel()
         connectJob = serviceScope.launch {
-            cleanupTunnel(updateState = true)
+            ownership.awaitRelease()
+            ensureActive()
+            ParadiseVpnRuntime.disconnected()
+            ParadiseVpnTileService.requestUpdate(this@ParadiseVpnService)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
     }
 
-    private fun cleanupTunnel(updateState: Boolean) {
-        healthJob?.cancel()
-        healthJob = null
+    @Synchronized
+    private fun finishSession() {
+        if (sessionConnectedStartTime == 0L) return
         // Stop traffic polling and capture session bytes before resetting the timer.
         TrafficStatsCollector.stop()
         val sessionUpload = TrafficStatsCollector.sessionTxBytes
         val sessionDownload = TrafficStatsCollector.sessionRxBytes
 
-        if (sessionConnectedStartTime > 0L) {
-            val duration = System.currentTimeMillis() - sessionConnectedStartTime
-            if (duration >= 1000L) {
-                statsStore.recordSession(
-                    durationMillis = duration,
-                    serverName = activeProfileName ?: "",
-                    uploadBytes = sessionUpload,
-                    downloadBytes = sessionDownload,
-                )
-            }
-            sessionConnectedStartTime = 0L
+        val duration = System.currentTimeMillis() - sessionConnectedStartTime
+        sessionConnectedStartTime = 0L
+        if (duration >= 1000L) {
+            statsStore.recordSession(
+                durationMillis = duration,
+                serverName = activeProfileName.orEmpty(),
+                uploadBytes = sessionUpload,
+                downloadBytes = sessionDownload,
+            )
         }
+    }
 
+    private fun cleanupTunnel() {
+        runCatching { finishSession() }.onFailure { Log.w(TAG, "Failed to record session", it) }
         runCatching { coreController?.stopLoop() }
             .onFailure { Log.w(TAG, "Xray stop failed", it) }
         coreController = null
@@ -655,34 +597,21 @@ class ParadiseVpnService : VpnService() {
         appliedUnderlying = null
         activeProfileName = null
 
-        if (updateState) {
-            runCatching { connectivityManager.bindProcessToNetwork(null) }
-            ParadiseVpnRuntime.disconnected()
-            ParadiseVpnTileService.requestUpdate(this)
-        }
+        tunBoundNetwork = null
+        runCatching { connectivityManager.bindProcessToNetwork(null) }
     }
 
     override fun onRevoke() {
-        connectionStore.clear()
-        activeRequest = null
-        reconnectJob?.cancel()
-        serviceScope.launch {
-            cleanupTunnel(updateState = true)
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-        }
-        super.onRevoke()
+        // VpnService may deliver revocation on a binder thread.
+        serviceScope.launch { requestDisconnect() }
     }
 
     override fun onDestroy() {
-        connectJob?.cancel()
-        reconnectJob?.cancel()
+        cancelCommands()
         if (networkCallbackRegistered) {
             runCatching { connectivityManager.unregisterNetworkCallback(networkCallback) }
             networkCallbackRegistered = false
         }
-        runCatching { connectivityManager.bindProcessToNetwork(null) }
-        cleanupTunnel(updateState = false)
         // Keep the last useful error visible in Compose after a failed start.
         // For normal shutdown/revoke, reflect the real disconnected state.
         if (ParadiseVpnRuntime.state.value.phase != VpnPhase.ERROR) {
@@ -732,7 +661,7 @@ class ParadiseVpnService : VpnService() {
         return builder
             .setSmallIcon(R.drawable.ic_paradise_tile)
             .setContentTitle(if (connecting) str(R.string.vpn_notification_connecting) else str(R.string.vpn_notification_connected))
-            .setContentText(profileName)
+            .setContentText(if (connecting) ParadiseVpnRuntime.state.value.detail ?: profileName else profileName)
             .setContentIntent(openIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -820,6 +749,7 @@ class ParadiseVpnService : VpnService() {
         val displayName = intent.getStringExtra(EXTRA_PROFILE_NAME)?.takeIf { it.isNotBlank() } ?: "Auto"
         return VpnConnectionRequest(
             subscriptionUrl = subscriptionUrl,
+            feedKey = intent.getStringExtra(EXTRA_FEED_KEY) ?: return null,
             displayName = displayName,
             address = intent.getStringExtra(EXTRA_ADDRESS),
             port = intent.getIntExtra(EXTRA_PORT, -1).takeIf { it > 0 },
@@ -835,20 +765,18 @@ class ParadiseVpnService : VpnService() {
         private const val MTU = 1280
         private const val NOTIFICATION_ID = 711
         private const val NOTIFICATION_CHANNEL = "paradise_vpn_connection"
-        private const val HEALTH_CHECK_URL = "https://www.gstatic.com/generate_204"
+        private val ownership = TunnelOwnership()
         private const val MAX_RECONNECT_ATTEMPTS = 3
         private const val RECONNECT_BASE_DELAY_MS = 2_000L
         private const val NETWORK_SETTLE_DELAY_MS = 1_500L
-        private const val HEALTH_GRACE_MS = 15_000L
         private const val HEALTH_INTERVAL_MS = 20_000L
         private const val HEALTH_PROBE_TIMEOUT_MS = 8_000L
         private const val HEALTH_FAILURES_BEFORE_RESTART = 2
-        private const val MAX_HEALTH_RESTARTS = 8
-        private const val HEALTH_RESTART_WINDOW_MS = 30 * 60_000L
         private const val MAX_DEBUG_STATUS_LENGTH = 500
 
         private const val ACTION_CONNECT = "su.paradisevpn.android.action.CONNECT"
         private const val ACTION_DISCONNECT = "su.paradisevpn.android.action.DISCONNECT"
+        private const val EXTRA_FEED_KEY = "feed_key"
         private const val EXTRA_SUBSCRIPTION_URL = "subscription_url"
         private const val EXTRA_PROFILE_NAME = "profile_name"
         private const val EXTRA_ADDRESS = "address"
@@ -863,8 +791,14 @@ class ParadiseVpnService : VpnService() {
             port: Int?,
             auto: Boolean,
         ) {
+            val binding = SubscriptionConfigCache(context).binding()
+            if (binding == null || binding.url != subscriptionUrl) {
+                ParadiseVpnRuntime.error(localizedString(context, R.string.quick_no_subscription))
+                return
+            }
             val intent = Intent(context, ParadiseVpnService::class.java)
                 .setAction(ACTION_CONNECT)
+                .putExtra(EXTRA_FEED_KEY, binding.key)
                 .putExtra(EXTRA_SUBSCRIPTION_URL, subscriptionUrl)
                 .putExtra(EXTRA_PROFILE_NAME, profileName)
                 .putExtra(EXTRA_ADDRESS, address)

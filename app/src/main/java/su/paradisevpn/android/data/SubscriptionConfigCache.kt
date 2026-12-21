@@ -3,7 +3,35 @@ package su.paradisevpn.android.data
 import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
+import android.util.AtomicFile
 import java.io.File
+import java.util.UUID
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
+internal data class FeedBinding(val accountId: Long, val subscriptionId: Long, val url: String, val key: String) {
+    fun matches(account: Long, subscription: Long, link: String) =
+        accountId == account && subscriptionId == subscription && url == link
+}
+
+internal data class FeedSnapshot(
+    val nodes: List<ParadiseNode>,
+    val profiles: List<ParadiseXrayProfile>,
+    val fetchedAt: Long,
+) {
+    fun locations(): ServerLocations {
+        val auto = profiles.firstOrNull { it.isAuto } ?: profiles.firstOrNull { it.hasBalancer }
+        val name = auto?.name?.takeIf { it.isNotBlank() }
+            ?: nodes.firstOrNull { it.name.contains("auto", ignoreCase = true) }?.name
+        return ServerLocations(nodes, name)
+    }
+}
 
 /** Small local cache used by the UI, background refresh and VPN service. */
 class SubscriptionConfigCache(context: Context) {
@@ -12,25 +40,95 @@ class SubscriptionConfigCache(context: Context) {
     private val cacheDir = File(appContext.filesDir, "subscription_cache").apply { mkdirs() }
     private val cipher = KeystoreAesGcm(CACHE_KEY_ALIAS)
 
-    var subscriptionUrl: String?
-        get() {
-            prefs.getString(KEY_URL_ENCRYPTED, null)?.let { encrypted ->
-                return runCatching { cipher.decrypt(encrypted) }
-                    .onFailure { clear() }
-                    .getOrNull()
-            }
-            return prefs.getString(KEY_URL_LEGACY, null)?.also { legacy ->
-                runCatching { subscriptionUrl = legacy }
-            }
-        }
-        set(value) {
-            val editor = prefs.edit().remove(KEY_URL_LEGACY)
-            if (value == null) editor.remove(KEY_URL_ENCRYPTED)
-            else editor.putString(KEY_URL_ENCRYPTED, cipher.encrypt(value))
-            editor.apply()
-        }
+    // A new key invalidates every previous file, worker and persisted VPN request,
+    // including the case where a subscription is reissued at the same URL.
+    internal fun binding(): FeedBinding? = synchronized(lock) {
+        runCatching {
+            val file = File(cacheDir, SUBSCRIPTION_FILE)
+            val record = secureRead(file)?.takeIf { it.encrypted } ?: return null
+            val json = JSONObject(record.text)
+            if (subscriptionEnded(json.optString("endDate"))) return null
+            FeedBinding(json.getLong("accountId"), json.getLong("id"),
+                json.getString("subscriptionUrl"), json.getString("feedKey"))
+        }.getOrNull()
+    }
 
-    fun saveNodes(nodes: List<ParadiseNode>) {
+    internal fun bind(accountId: Long, subscription: ParadiseSubscription): FeedBinding = synchronized(lock) {
+        require(subscription.isActive && !subscription.isExpired && !subscriptionEnded(subscription.endDate))
+        val url = requireNotNull(subscription.subscriptionUrl?.takeIf { it.isNotBlank() })
+        val previous = binding()
+        val binding = previous?.takeIf { it.matches(accountId, subscription.id, url) }
+            ?: FeedBinding(accountId, subscription.id, url, UUID.randomUUID().toString())
+        if (previous != binding) clearVpnAccess()
+        saveSubscription(subscription, binding)
+        binding
+    }
+
+    internal fun updateIfCurrent(
+        previous: FeedBinding,
+        accountId: Long,
+        subscription: ParadiseSubscription?,
+    ): FeedBinding? = synchronized(lock) {
+        if (previous != binding()) return null
+        if (subscription == null || subscription.subscriptionUrl.isNullOrBlank()) {
+            clearVpnAccess()
+            return null
+        }
+        bind(accountId, subscription)
+    }
+
+    fun loadLocations(): ServerLocations = binding()?.let { snapshot(it)?.locations() } ?: ServerLocations()
+
+    internal fun snapshot(expected: FeedBinding): FeedSnapshot? = synchronized(lock) {
+        if (expected != binding()) return null
+        runCatching {
+            val data = secureRead(File(cacheDir, SNAPSHOT_FILE))?.takeIf { it.encrypted } ?: return null
+            val json = JSONObject(data.text)
+            if (json.getString("feedKey") != expected.key) return null
+            FeedSnapshot(decodeNodes(json.getJSONArray("nodes")),
+                decodeProfiles(json.getJSONArray("profiles")), json.getLong("fetchedAt"))
+        }.getOrNull()
+    }
+
+    private fun publish(expected: FeedBinding, snapshot: FeedSnapshot) = synchronized(lock) {
+        check(expected == binding()) { "Subscription changed while refreshing" }
+        val record = JSONObject().put("feedKey", expected.key)
+            .put("fetchedAt", snapshot.fetchedAt)
+            .put("nodes", encodeNodes(snapshot.nodes))
+            .put("profiles", encodeProfiles(snapshot.profiles))
+        secureWrite(File(cacheDir, SNAPSHOT_FILE), record.toString())
+        SubscriptionRefreshSettings(appContext).markRefreshed(snapshot.fetchedAt)
+    }
+
+    // One writer across the dashboard, worker, tile and service. No cache lock during HTTP.
+    internal suspend fun refresh(
+        expected: FeedBinding,
+        client: BackendSubscriptionClient,
+        forConnection: Boolean = false,
+    ): FeedSnapshot = withContext(Dispatchers.IO) {
+        refreshMutex.withLock {
+            check(binding() == expected) { "Subscription changed" }
+            val cached = if (forConnection) snapshot(expected) else null
+            val settings = SubscriptionRefreshSettings(appContext)
+            val age = System.currentTimeMillis() - (cached?.fetchedAt ?: 0L)
+            val ttl = (settings.intervalHours.takeIf { it > 0 } ?: 12L) * 3_600_000L
+            if (cached != null && cached.profiles.isNotEmpty() && age in 0..ttl) return@withLock cached
+            try {
+                val nodes = client.loadNodes(expected.url)
+                val profiles = client.loadXrayProfiles(expected.url)
+                currentCoroutineContext().ensureActive()
+                FeedSnapshot(nodes, profiles, System.currentTimeMillis()).also { publish(expected, it) }
+            } catch (error: Exception) {
+                if (error is FeedAccessDenied) {
+                    synchronized(lock) { if (expected == binding()) clearVpnAccess() }
+                }
+                if (cached != null && cached.profiles.isNotEmpty() && expected == binding() &&
+                    canUseStaleFeed(error, age)) cached else throw error
+            }
+        }
+    }
+
+    private fun encodeNodes(nodes: List<ParadiseNode>): JSONArray {
         val array = JSONArray()
         nodes.forEach { node ->
             array.put(JSONObject().apply {
@@ -45,16 +143,11 @@ class SubscriptionConfigCache(context: Context) {
                 put("raw", node.rawConfig)
             })
         }
-        secureWrite(File(cacheDir, NODES_FILE), array.toString())
+        return array
     }
 
-    fun loadNodes(): List<ParadiseNode> = runCatching {
-        val file = File(cacheDir, NODES_FILE)
-        if (!file.isFile) return emptyList()
-        val raw = secureRead(file) ?: return emptyList()
-        val wasLegacy = !raw.encrypted
-        val array = JSONArray(raw.text)
-        val nodes = buildList {
+    private fun decodeNodes(array: JSONArray): List<ParadiseNode> {
+        return buildList {
             for (i in 0 until array.length()) {
                 val item = array.optJSONObject(i) ?: continue
                 add(
@@ -72,11 +165,9 @@ class SubscriptionConfigCache(context: Context) {
                 )
             }
         }
-        if (wasLegacy) runCatching { saveNodes(nodes) }
-        nodes
-    }.getOrDefault(emptyList())
+    }
 
-    fun saveProfiles(profiles: List<ParadiseXrayProfile>) {
+    private fun encodeProfiles(profiles: List<ParadiseXrayProfile>): JSONArray {
         val array = JSONArray()
         profiles.forEach { profile ->
             array.put(JSONObject().apply {
@@ -86,16 +177,11 @@ class SubscriptionConfigCache(context: Context) {
                 put("addresses", JSONArray(profile.outboundAddresses.toList()))
             })
         }
-        secureWrite(File(cacheDir, PROFILES_FILE), array.toString())
+        return array
     }
 
-    fun loadProfiles(): List<ParadiseXrayProfile> = runCatching {
-        val file = File(cacheDir, PROFILES_FILE)
-        if (!file.isFile) return emptyList()
-        val raw = secureRead(file) ?: return emptyList()
-        val wasLegacy = !raw.encrypted
-        val array = JSONArray(raw.text)
-        val profiles = buildList {
+    private fun decodeProfiles(array: JSONArray): List<ParadiseXrayProfile> {
+        return buildList {
             for (i in 0 until array.length()) {
                 val item = array.optJSONObject(i) ?: continue
                 val addresses = item.optJSONArray("addresses")
@@ -113,9 +199,7 @@ class SubscriptionConfigCache(context: Context) {
                 )
             }
         }
-        if (wasLegacy) runCatching { saveProfiles(profiles) }
-        profiles
-    }.getOrDefault(emptyList())
+    }
 
     fun saveUser(user: ParadiseUser) {
         val json = JSONObject().apply {
@@ -156,8 +240,10 @@ class SubscriptionConfigCache(context: Context) {
         )
     }.getOrNull()
 
-    fun saveSubscription(subscription: ParadiseSubscription) {
+    private fun saveSubscription(subscription: ParadiseSubscription, binding: FeedBinding) {
         val json = JSONObject().apply {
+            put("accountId", binding.accountId)
+            put("feedKey", binding.key)
             put("id", subscription.id)
             put("status", subscription.status)
             put("isTrial", subscription.isTrial)
@@ -233,44 +319,42 @@ class SubscriptionConfigCache(context: Context) {
         )
     }.getOrNull()
 
-    fun clear() {
-        prefs.edit().remove(KEY_URL_LEGACY).remove(KEY_URL_ENCRYPTED).apply()
-        File(cacheDir, NODES_FILE).delete()
-        File(cacheDir, PROFILES_FILE).delete()
+    fun clear() = synchronized(lock) {
+        clearVpnAccess()
         File(cacheDir, USER_FILE).delete()
-        File(cacheDir, SUBSCRIPTION_FILE).delete()
         File(cacheDir, BALANCE_FILE).delete()
+        Unit
     }
 
-    /** Remove every credential/config that could start VPN, while preserving account UI data. */
-    fun clearVpnAccess() {
+    fun clearVpnAccess() = synchronized(lock) {
+        AtomicFile(File(cacheDir, SUBSCRIPTION_FILE)).delete()
+        AtomicFile(File(cacheDir, SNAPSHOT_FILE)).delete()
         prefs.edit().remove(KEY_URL_LEGACY).remove(KEY_URL_ENCRYPTED).apply()
         File(cacheDir, NODES_FILE).delete()
         File(cacheDir, PROFILES_FILE).delete()
-        File(cacheDir, SUBSCRIPTION_FILE).delete()
+        SubscriptionRefreshSettings(appContext).resetLastRefresh()
+        revisions.value++
     }
 
-    private fun secureWrite(target: File, text: String) {
-        atomicWrite(target, ENCRYPTED_PREFIX + cipher.encrypt(text))
-    }
-
-    private fun secureRead(target: File): SecureText? {
-        val stored = runCatching { target.readText() }.getOrNull() ?: return null
-        if (!stored.startsWith(ENCRYPTED_PREFIX)) return SecureText(stored, encrypted = false)
-        return runCatching {
-            SecureText(cipher.decrypt(stored.removePrefix(ENCRYPTED_PREFIX)), encrypted = true)
-        }.onFailure { target.delete() }.getOrNull()
-    }
-
-    private fun atomicWrite(target: File, text: String) {
-        target.parentFile?.mkdirs()
-        val temp = File(target.parentFile, "${target.name}.tmp")
-        temp.writeText(text)
-        if (target.exists()) target.delete()
-        if (!temp.renameTo(target)) {
-            target.writeText(text)
-            temp.delete()
+    private fun secureWrite(target: File, text: String) = synchronized(lock) {
+        val encrypted = ENCRYPTED_PREFIX + cipher.encrypt(text)
+        val file = AtomicFile(target)
+        val output = file.startWrite()
+        try {
+            output.write(encrypted.toByteArray())
+            file.finishWrite(output)
+        } catch (error: Throwable) {
+            file.failWrite(output)
+            throw error
         }
+    }
+
+    private fun secureRead(target: File): SecureText? = synchronized(lock) {
+        val stored = runCatching { AtomicFile(target).readFully().decodeToString() }.getOrNull() ?: return null
+        if (!stored.startsWith(ENCRYPTED_PREFIX)) return SecureText(stored, encrypted = false)
+        runCatching {
+            SecureText(cipher.decrypt(stored.removePrefix(ENCRYPTED_PREFIX)), encrypted = true)
+        }.getOrNull()
     }
 
     private fun JSONObject.optNullableString(key: String): String? =
@@ -279,6 +363,11 @@ class SubscriptionConfigCache(context: Context) {
     private data class SecureText(val text: String, val encrypted: Boolean)
 
     companion object {
+        private val lock = Any()
+        private val refreshMutex = Mutex()
+        private val revisions = MutableStateFlow(0L)
+        internal val changes = revisions.asStateFlow()
+        private const val SNAPSHOT_FILE = "feed.json"
         private const val PREFS = "paradise_subscription_cache"
         private const val KEY_URL_LEGACY = "subscription_url"
         private const val KEY_URL_ENCRYPTED = "subscription_url_encrypted"

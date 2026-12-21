@@ -20,22 +20,22 @@ class SubscriptionRefreshWorker(
         val cache = SubscriptionConfigCache(applicationContext)
         val tokenStore = SecureTokenStore(applicationContext)
         val generation = tokenStore.generation()
-        val url = tokenStore.withGeneration(generation) {
-            if (tokenStore.hasSession()) cache.subscriptionUrl else null
+        val previous = tokenStore.withGeneration(generation) {
+            if (tokenStore.hasSession()) cache.binding() else null
         }
             ?: return Result.success()
         val client = BackendSubscriptionClient(applicationContext)
         return try {
-            val nodes = client.loadNodes(url)
-            val profiles = client.loadXrayProfiles(url)
-            val saved = tokenStore.withGeneration(generation) {
-                if (cache.subscriptionUrl != url) return@withGeneration false
-                cache.saveNodes(nodes)
-                cache.saveProfiles(profiles)
-                SubscriptionRefreshSettings(applicationContext).markRefreshed()
-                true
-            }
-            if (saved != true) return Result.success()
+            val api = ParadiseApi(tokenStore, applicationContext)
+            val user = api.getMe()
+            val subscription = api.getSubscription().subscription
+            val devices = subscription?.let { api.getDevices(it.id) }
+            val access = resolveVpnAccess(subscription, devices, client.deviceHwid())
+            val binding = tokenStore.withGeneration(generation) {
+                cache.updateIfCurrent(previous, user.id, subscription?.takeIf { access.allowed })
+            } ?: return Result.success()
+            cache.refresh(binding, client)
+            if (generation != tokenStore.generation() || cache.binding() != binding) return Result.success()
 
             // Push-уведомления об истечении подписки
             val sub = cache.loadSubscription()
@@ -62,6 +62,8 @@ class SubscriptionRefreshWorker(
             Result.success()
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (_: FeedAccessDenied) {
+            Result.success()
         } catch (_: Exception) {
             Result.retry()
         }

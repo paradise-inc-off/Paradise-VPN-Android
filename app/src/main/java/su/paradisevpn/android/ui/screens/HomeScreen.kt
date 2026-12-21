@@ -2,6 +2,8 @@ package su.paradisevpn.android.ui.screens
 import su.paradisevpn.android.ui.icons.AppIcons
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
@@ -33,8 +35,10 @@ import su.paradisevpn.android.ui.components.ParadiseOutlinedButton
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.OutlinedCard as Card
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -51,27 +55,54 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import su.paradisevpn.android.data.ParadiseUiState
-import su.paradisevpn.android.data.ParadiseNode
 import su.paradisevpn.android.data.VpnAccessState
 import su.paradisevpn.android.ui.description
 import su.paradisevpn.android.ui.title
 import su.paradisevpn.android.ui.components.MetricPill
 import su.paradisevpn.android.ui.components.ParadiseBottomSpacer
 import su.paradisevpn.android.ui.components.ParadiseBrand
+import su.paradisevpn.android.ui.components.ParadiseLogoMark
 import su.paradisevpn.android.ui.components.paradiseAction
+import su.paradisevpn.android.ui.components.paradisePrimaryColors
 import su.paradisevpn.android.ui.i18n.tr
 import su.paradisevpn.android.vpn.ParadiseVpnStatus
 import su.paradisevpn.android.vpn.VpnPhase
+
+@Composable
+private fun ConnectionLogo(phase: VpnPhase) {
+    val connecting = phase == VpnPhase.CONNECTING
+    val connected = phase == VpnPhase.CONNECTED
+    val fullSize = 104.dp
+    val size by animateDpAsState(
+        targetValue = if (connecting) fullSize * 0.75f else fullSize,
+        animationSpec = if (connected) spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow)
+            else ParadiseMotion.enterSpec(),
+        label = "connectionLogoSize",
+    )
+    val tint by animateColorAsState(
+        targetValue = when {
+            connecting -> LocalParadiseStatus.current.warning
+            connected -> MaterialTheme.colorScheme.primary
+            else -> LocalContentColor.current
+        },
+        animationSpec = ParadiseMotion.enterSpec(),
+        label = "connectionLogoTint",
+    )
+    // Keep the status text in place while the logo changes size.
+    Box(Modifier.size(fullSize), contentAlignment = Alignment.Center) {
+        ParadiseLogoMark(modifier = Modifier.size(size), tint = tint)
+    }
+}
 
 @Composable
 fun HomeScreen(
     vpnStatus: ParadiseVpnStatus,
     selectedServerId: String,
     state: ParadiseUiState,
-    nodes: List<ParadiseNode>,
     access: VpnAccessState,
     onToggleConnection: () -> Unit,
     onOpenServers: () -> Unit,
@@ -82,8 +113,10 @@ fun HomeScreen(
     val accessBlocked = !access.allowed
     val connected = access.allowed && vpnStatus.phase == VpnPhase.CONNECTED
     val disconnecting = access.allowed && vpnStatus.phase == VpnPhase.DISCONNECTING
-    val selectedServer = nodes.firstOrNull { it.id == selectedServerId }
-    val selectedName = if (selectedServerId == "auto") "Auto" else selectedServer?.displayName ?: "Paradise"
+    val selectedServer = state.locations.nodes.firstOrNull { it.id == selectedServerId }
+    val (selectedName, selectedNote) = remember(state.locations, selectedServerId, connected, vpnStatus.profileName) {
+        state.locations.label(selectedServerId, vpnStatus.profileName.takeIf { connected })
+    }
     val selectedFlag = countryFlag(selectedServer?.countryCode)
     val statusLabel = if (accessBlocked) access.title() else when (vpnStatus.phase) {
         VpnPhase.CONNECTED -> tr("Подключено", "Connected")
@@ -142,43 +175,56 @@ fun HomeScreen(
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
         ) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(ParadiseSectionGap)) {
-                AnimatedContent(
-                    targetState = vpnStatus.phase.takeIf { access.allowed },
-                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                    transitionSpec = { fadeIn(ParadiseMotion.enterSpec()) togetherWith fadeOut(ParadiseMotion.exitSpec()) },
-                    label = "connectionStatus",
-                ) { phase ->
-                    val colors = LocalParadiseStatus.current
-                    val (icon, tint) = when (phase) {
-                        VpnPhase.CONNECTED -> AppIcons.VerifiedUser to colors.success
-                        VpnPhase.CONNECTING, VpnPhase.DISCONNECTING -> AppIcons.HourglassTop to colors.warning
-                        VpnPhase.ERROR -> AppIcons.ErrorOutline to colors.error
-                        null -> AppIcons.Lock to colors.warning
-                        VpnPhase.DISCONNECTED -> AppIcons.Security to MaterialTheme.colorScheme.onSurfaceVariant
+                val statusPhase = vpnStatus.phase.takeIf { access.allowed }
+                val colors = LocalParadiseStatus.current
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    when (statusPhase) {
+                        null -> Icon(AppIcons.Lock, contentDescription = null, tint = colors.warning)
+                        VpnPhase.ERROR -> Icon(AppIcons.ErrorOutline, contentDescription = null, tint = colors.error)
+                        else -> ConnectionLogo(statusPhase)
                     }
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(24.dp))
-                        Text(
-                            when (phase) {
-                                null -> access.title()
-                                VpnPhase.CONNECTED -> tr("Подключено", "Connected")
-                                VpnPhase.CONNECTING -> if (vpnStatus.reconnecting) {
-                                    tr("Переподключение", "Reconnecting")
-                                } else tr("Подключение", "Connecting")
-                                VpnPhase.DISCONNECTING -> tr("Отключение", "Disconnecting")
-                                VpnPhase.ERROR -> tr("Ошибка подключения", "Connection error")
-                                VpnPhase.DISCONNECTED -> tr("Отключено", "Disconnected")
-                            },
-                            style = MaterialTheme.typography.displaySmall,
-                        )
-                        val detail = when (phase) {
-                            null -> access.description()
-                            VpnPhase.CONNECTING -> tr("Проверяем сервер и запускаем туннель", "Checking the server and starting the tunnel")
-                            VpnPhase.ERROR -> vpnStatus.error ?: tr("Проверьте сеть и попробуйте ещё раз", "Check your network and try again")
-                            else -> null
-                        }
-                        if (detail != null) {
-                            Text(detail, style = MaterialTheme.typography.bodyMedium, color = tint)
+                    AnimatedContent(
+                        targetState = statusPhase,
+                        modifier = Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
+                        transitionSpec = { fadeIn(ParadiseMotion.enterSpec()) togetherWith fadeOut(ParadiseMotion.exitSpec()) },
+                        label = "connectionStatus",
+                    ) { phase ->
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                when (phase) {
+                                    null -> access.title()
+                                    VpnPhase.CONNECTED -> tr("Подключено", "Connected")
+                                    VpnPhase.CONNECTING -> if (vpnStatus.reconnecting) {
+                                        tr("Переподключение", "Reconnecting")
+                                    } else tr("Подключение", "Connecting")
+                                    VpnPhase.DISCONNECTING -> tr("Отключение", "Disconnecting")
+                                    VpnPhase.ERROR -> tr("Ошибка подключения", "Connection error")
+                                    VpnPhase.DISCONNECTED -> tr("Отключено", "Disconnected")
+                                },
+                                style = MaterialTheme.typography.displaySmall,
+                                textAlign = TextAlign.Center,
+                            )
+                            val detail = when (phase) {
+                                null -> access.description()
+                                VpnPhase.CONNECTING -> vpnStatus.detail ?: tr("Проверяем сервер и запускаем туннель", "Checking the server and starting the tunnel")
+                                VpnPhase.ERROR -> vpnStatus.error ?: tr("Проверьте сеть и попробуйте ещё раз", "Check your network and try again")
+                                else -> null
+                            }
+                            if (detail != null) {
+                                Text(
+                                    detail,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = if (phase == VpnPhase.ERROR) colors.error else colors.warning,
+                                    textAlign = TextAlign.Center,
+                                )
+                            }
                         }
                     }
                 }
@@ -229,11 +275,13 @@ fun HomeScreen(
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
                             )
-                            Text(
-                                if (selectedServerId == "auto") tr("Обход глушилок | работает Gemini", "Bypasses blocks | Gemini works") else tr("Выбранная локация", "Selected location"),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                            if (selectedNote.isNotBlank()) {
+                                Text(
+                                    selectedNote,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                         }
                         Icon(AppIcons.KeyboardArrowRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
@@ -242,6 +290,12 @@ fun HomeScreen(
                 ParadiseButton(
                     onClick = if (accessBlocked) onOpenSubscription else onToggleConnection,
                     enabled = !disconnecting,
+                    border = null,
+                    colors = if (connected) {
+                        ButtonDefaults.buttonColors()
+                    } else {
+                        paradisePrimaryColors()
+                    },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).semantics {
                         stateDescription = statusLabel
                     },
@@ -324,7 +378,7 @@ private fun SubscriptionMiniCard(
                         .padding(horizontal = 12.dp),
                 ) {
                     Text(
-                        subscription?.tariffName?.takeIf { it.isNotBlank() } ?: if (subscription != null) tr("Безлимит", "Unlimited") else tr("Подписка", "Subscription"),
+                        tr("Подписка", "Subscription"),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                     )

@@ -18,7 +18,17 @@ import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
 
-class SubscriptionFeedException(message: String) : Exception(message)
+open class SubscriptionFeedException(message: String) : Exception(message)
+internal class FeedAccessDenied(message: String) : SubscriptionFeedException(message)
+internal class TemporaryFeedFailure(message: String) : SubscriptionFeedException(message)
+
+// Never mask a denial, cancellation, TLS validation error or malformed configuration.
+internal fun canUseStaleFeed(error: Exception, ageMillis: Long): Boolean =
+    ageMillis in 0L..(48L * 3_600_000L) && when (error) {
+        is TemporaryFeedFailure, is java.net.UnknownHostException, is java.net.SocketTimeoutException,
+        is java.net.SocketException -> true
+        else -> false
+    }
 
 /**
  * Reads the same personal subscription URL that Paradise Cabinet gives the user.
@@ -69,7 +79,10 @@ class BackendSubscriptionClient(context: Context) {
                 )
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (denied: FeedAccessDenied) {
+                throw denied
             } catch (error: Exception) {
+                if (error is java.io.IOException || error is TemporaryFeedFailure) throw error
                 lastError = error
             }
         }
@@ -117,29 +130,25 @@ class BackendSubscriptionClient(context: Context) {
             connection.setRequestProperty("x-device-model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
 
             val code = connection.responseCode
-            val body = (if (code in 200..299) connection.inputStream else connection.errorStream)
-                ?.readBoundedUtf8(8 * 1024 * 1024)
-                .orEmpty()
-
             if (connection.getHeaderField("x-hwid-max-devices-reached").equals("true", ignoreCase = true) ||
                 connection.getHeaderField("x-hwid-limit").equals("true", ignoreCase = true)
             ) {
-                throw SubscriptionFeedException(
+                throw FeedAccessDenied(
                     t("Достигнут лимит устройств. Отключите старое устройство в разделе «Подписка».", "Device limit reached. Disconnect an old device in Subscription."),
                 )
             }
             if (connection.getHeaderField("x-hwid-not-supported").equals("true", ignoreCase = true)) {
-                throw SubscriptionFeedException(t("Сервер не принял идентификатор устройства. Обновите подписку ещё раз.", "The server rejected the device identifier. Refresh the subscription again."))
+                throw FeedAccessDenied(t("Сервер не принял идентификатор устройства. Обновите подписку ещё раз.", "The server rejected the device identifier. Refresh the subscription again."))
             }
             if (code !in 200..299) {
-                throw SubscriptionFeedException(
-                    when (code) {
-                        401, 403 -> t("Ссылка подписки недоступна для этого аккаунта", "The subscription link is not available for this account")
-                        404 -> t("Не удалось получить конфигурацию подписки", "Could not get subscription configuration")
-                        else -> t("Не удалось загрузить подписку (HTTP $code)", "Could not load subscription (HTTP $code)")
-                    },
-                )
+                val message = t("Не удалось загрузить подписку (HTTP $code)", "Could not load subscription (HTTP $code)")
+                throw when (code) {
+                    401, 403, 404, 410 -> FeedAccessDenied(t("Ссылка подписки недоступна для этого аккаунта", "The subscription link is not available for this account"))
+                    408, 429, in 500..599 -> TemporaryFeedFailure(message)
+                    else -> SubscriptionFeedException(message)
+                }
             }
+            val body = connection.inputStream.readBoundedUtf8(8 * 1024 * 1024)
             if (body.isBlank()) throw SubscriptionFeedException(t("Подписка вернула пустой ответ", "The subscription returned an empty response"))
             if (looksLikeHtml(body)) {
                 throw SubscriptionFeedException(t("Paradise Backend вернул HTML вместо конфигурации", "Paradise Backend returned HTML instead of a configuration"))

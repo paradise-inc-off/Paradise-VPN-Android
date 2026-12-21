@@ -6,6 +6,7 @@ import su.paradisevpn.android.data.KeystoreAesGcm
 
 internal data class VpnConnectionRequest(
     val subscriptionUrl: String,
+    val feedKey: String,
     val displayName: String,
     val address: String?,
     val port: Int?,
@@ -20,6 +21,7 @@ internal class VpnConnectionStore(context: Context) {
     fun save(request: VpnConnectionRequest) {
         val json = JSONObject()
             .put("subscription_url", request.subscriptionUrl)
+            .put("feed_key", request.feedKey)
             .put("display_name", request.displayName)
             .put("address", request.address ?: JSONObject.NULL)
             .put("port", request.port ?: JSONObject.NULL)
@@ -32,6 +34,7 @@ internal class VpnConnectionStore(context: Context) {
         return runCatching {
             val json = JSONObject(cipher.decrypt(encrypted))
             VpnConnectionRequest(
+                feedKey = json.getString("feed_key"),
                 subscriptionUrl = json.getString("subscription_url")
                     .takeIf { it.startsWith("https://", ignoreCase = true) }
                     ?: error("Invalid subscription URL"),

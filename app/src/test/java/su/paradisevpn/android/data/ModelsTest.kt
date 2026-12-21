@@ -90,4 +90,24 @@ class ModelsTest {
             splitServerLabel("[LTE] Netherlands [без рекламы]"),
         )
     }
+
+    @Test
+    fun locationLabelsKeepFlagsOutOfTitlesAcrossConnectionChanges() {
+        val node = ParadiseNode("a", "🇨🇿 Czech", "vless", null, null, null, null, "CZ", "")
+        val locations = ServerLocations(listOf(node, node.copy(id = "b", name = "🇨🇿 Czech [video]")))
+        assertEquals("Czech" to "", locations.label("a", node.name))
+        assertEquals("Czech" to "video", locations.label("b"))
+        assertEquals("Czech" to "video", locations.label("b", "🇨🇿 Czech [video]"))
+        assertEquals("Czech" to "new", locations.label("a", "🇨🇿 Czech [new]"))
+    }
+
+    @Test
+    fun renamedBalancerSuppliesAutoTitleAndNoteBeforeConnecting() {
+        val profile = ParadiseXrayProfile("id", "⭐️ Fastest [live note]", """{"routing":{"balancers":[{}]}}""", emptySet())
+        val locations = FeedSnapshot(emptyList(), listOf(profile), 0).locations()
+        assertEquals("Fastest" to "live note", locations.label("auto"))
+        assertEquals(locations.label("auto"), locations.label("auto", profile.name))
+        assertEquals("Fastest" to "live note", ServerLocations().label("auto", profile.name))
+        assertEquals("Auto" to "", ServerLocations().label("auto"))
+    }
 }

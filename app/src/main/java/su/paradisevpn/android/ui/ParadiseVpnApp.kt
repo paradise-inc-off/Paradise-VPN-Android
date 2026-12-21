@@ -413,7 +413,7 @@ private fun AuthenticatedParadise(
             return
         }
 
-        val currentNodes = state.subscriptionNodes
+        val currentNodes = state.locations.nodes
         val selectedNode = currentNodes.firstOrNull { it.id == selectedServerId }
         if (selectedServerId != "auto" && selectedNode == null) {
             if (currentNodes.isNotEmpty()) {
@@ -460,7 +460,6 @@ private fun AuthenticatedParadise(
                     vpnStatus = vpnStatus,
                     selectedServerId = selectedServerId,
                     state = state,
-                    nodes = state.subscriptionNodes,
                     access = vpnAccess,
                     onToggleConnection = ::toggleVpn,
                     onOpenServers = { openRoot(ServersDestination) },
@@ -472,22 +471,21 @@ private fun AuthenticatedParadise(
             ScreenContainer {
                 ServersScreen(
                     selectedId = selectedServerId,
-                    nodes = state.subscriptionNodes,
+                    locations = state.locations,
                     loading = state.nodesLoading || state.refreshing,
                     error = state.nodesError,
                     access = vpnAccess,
                     onOpenSubscription = { openRoot(SubscriptionDestination) },
                     onRefresh = onRefreshNodes,
                     onServerSelected = { id ->
-                        val wasConnected = vpnStatus.phase == VpnPhase.CONNECTED
+                        val wasConnected = vpnStatus.phase == VpnPhase.CONNECTED || vpnStatus.phase == VpnPhase.CONNECTING
                         val previousServerId = selectedServerId
                         selectedServerId = id
                         selectionStore.saveSelectedServerId(id)
                         // Seamless Switch (п.6): если VPN подключён, переключаем
                         // на новый сервер без фазы DISCONNECTED.
                         if (wasConnected && id != previousServerId) {
-                            val serverName = if (id == "auto") "Auto"
-                            else state.subscriptionNodes.firstOrNull { it.id == id }?.displayName ?: "Auto"
+                            val serverName = state.locations.label(id).first
                             onShowSnackbar(
                                 su.paradisevpn.android.ui.i18n.tr(
                                     "Переключаемся на $serverName…",
@@ -513,7 +511,7 @@ private fun AuthenticatedParadise(
                     renewalLoading = state.renewalLoading,
                     devicePurchaseLoading = state.devicePurchaseLoading,
                     revokeLoading = state.revokeLoading,
-                    locationCount = state.subscriptionNodes.count { !it.name.contains("auto", ignoreCase = true) },
+                    locationCount = state.locations.manualNodes.size,
                     onRefreshRenewalOptions = { scope.launch { session.refreshRenewalOptions() } },
                     onRenewSubscription = { days -> scope.launch { session.renewSubscription(days) } },
                     onOpenBalance = { openRoot(BalanceDestination) },

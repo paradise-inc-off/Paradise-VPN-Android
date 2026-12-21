@@ -19,6 +19,7 @@ data class ParadiseVpnStatus(
     val connectedAtMillis: Long? = null,
     val latencyMs: Long? = null,
     val reconnecting: Boolean = false,
+    val detail: String? = null,
 ) {
     val connected: Boolean get() = phase == VpnPhase.CONNECTED
     val busy: Boolean get() = phase == VpnPhase.CONNECTING || phase == VpnPhase.DISCONNECTING
@@ -32,11 +33,12 @@ object ParadiseVpnRuntime {
     private val _state = MutableStateFlow(ParadiseVpnStatus())
     val state: StateFlow<ParadiseVpnStatus> = _state.asStateFlow()
 
-    internal fun connecting(profileName: String, reconnecting: Boolean = false) {
+    internal fun connecting(profileName: String, reconnecting: Boolean = false, detail: String? = null) {
         _state.value = ParadiseVpnStatus(
             phase = VpnPhase.CONNECTING,
             profileName = profileName,
             reconnecting = reconnecting,
+            detail = detail,
         )
     }
 
@@ -75,4 +77,14 @@ object ParadiseVpnRuntime {
     fun clearError() {
         if (_state.value.phase == VpnPhase.ERROR) disconnected()
     }
+}
+
+// Both probes use core.Dial and follow the provider's default route. Google
+// probes alone would only verify GeminiBalancer in the Paradise Auto profile.
+internal suspend fun probeRoute(measure: suspend (String) -> Long): Long? {
+    for (url in listOf("https://cp.cloudflare.com/generate_204", "https://detectportal.firefox.com/success.txt")) {
+        val delay = measure(url)
+        if (delay >= 0L) return delay
+    }
+    return null
 }

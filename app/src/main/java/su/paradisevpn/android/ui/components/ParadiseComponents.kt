@@ -294,7 +294,7 @@ fun ExpressiveCard(
 }
 
 @Composable
-private fun paradisePrimaryColors() = ButtonDefaults.buttonColors(
+internal fun paradisePrimaryColors() = ButtonDefaults.buttonColors(
     containerColor = MaterialTheme.colorScheme.onSurface,
     contentColor = MaterialTheme.colorScheme.background,
 )
@@ -392,13 +392,14 @@ fun ParadiseBottomSpacer() {
 fun ParadiseLogoMark(
     modifier: Modifier = Modifier,
     contentDescription: String? = null,
+    tint: Color = MaterialTheme.colorScheme.onSurface,
 ) {
     Image(
         painter = painterResource(R.drawable.paradise_editorial_mark),
         contentDescription = contentDescription,
         modifier = modifier,
         contentScale = ContentScale.Fit,
-        colorFilter = ColorFilter.tint(MaterialTheme.colorScheme.onSurface),
+        colorFilter = ColorFilter.tint(tint),
     )
 }
 

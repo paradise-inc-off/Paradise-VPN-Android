@@ -1,6 +1,11 @@
 package su.paradisevpn.android.ui.icons
 
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.unit.dp
 import com.phosphor.icons.PhIcons
 import com.phosphor.icons.filled.CrownFill
 import com.phosphor.icons.filled.DotsThreeFill
@@ -95,6 +100,25 @@ object AppIcons {
     val Remove: ImageVector get() = PhIcons.Regular.Minus
     val Link: ImageVector get() = PhIcons.Regular.Link
     val ContentCopy: ImageVector get() = PhIcons.Regular.Copy
+    val Fragmentation: ImageVector by lazy {
+        ImageVector.Builder("Fragmentation", 24.dp, 24.dp, 24f, 24f).apply {
+            path(stroke = SolidColor(Color.Black), strokeLineWidth = 1.5f, strokeLineJoin = StrokeJoin.Round) {
+                // A single packet above its three fragments.
+                moveTo(2.5f, 4f)
+                horizontalLineTo(21.5f)
+                verticalLineTo(10f)
+                horizontalLineTo(2.5f)
+                close()
+                for (left in listOf(2.5f, 9.5f, 16.5f)) {
+                    moveTo(left, 14f)
+                    horizontalLineTo(left + 5f)
+                    verticalLineTo(20f)
+                    horizontalLineTo(left)
+                    close()
+                }
+            }
+        }.build()
+    }
     val Speed: ImageVector get() = PhIcons.Regular.Gauge
     val Refresh: ImageVector get() = PhIcons.Regular.ArrowClockwise
     val Autorenew: ImageVector get() = PhIcons.Regular.ArrowsClockwise

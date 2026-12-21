@@ -218,13 +218,13 @@ fun DomainRoutingScreen(
                                     Text(
                                         text = if (isWhitelist)
                                             tr(
-                                                "Только перечисленные домены и их поддомены идут через VPN (напр. google.com также направит mail.google.com). Всё остальное — напрямую.",
-                                                "Only listed domains and their subdomains are routed through VPN (e.g. google.com also covers mail.google.com). Everything else goes directly.",
+                                                "VPN используется для распознанных доменов из списка и их поддоменов. Если имя скрыто или соединение идёт по IP, трафик может пойти напрямую. После изменений переподключитесь.",
+                                                "Recognized domains on the list and their subdomains use the VPN. Hidden names and IP-only connections may go directly. Reconnect to apply changes.",
                                             )
                                         else
                                             tr(
-                                                "Перечисленные домены и их поддомены обходят VPN (напр. google.com также исключит chrome.google.com). Всё остальное — через VPN.",
-                                                "Listed domains and their subdomains bypass the VPN (e.g. google.com also excludes chrome.google.com). Everything else goes through VPN.",
+                                                "Распознанные домены из списка и их поддомены обходят VPN. Остальные соединения следуют правилам профиля. После изменений переподключитесь.",
+                                                "Recognized domains on the list and their subdomains bypass the VPN. Other connections follow the profile rules. Reconnect to apply changes.",
                                             ),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onPrimaryContainer,

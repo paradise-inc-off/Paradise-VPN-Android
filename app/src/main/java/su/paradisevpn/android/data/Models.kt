@@ -70,6 +70,11 @@ data class ParadiseXrayProfile(
     val rawConfig: String,
     val outboundAddresses: Set<String>,
 ) {
+    internal val hasBalancer: Boolean
+        get() = runCatching {
+            (JSONObject(rawConfig).optJSONObject("routing")?.optJSONArray("balancers")?.length() ?: 0) > 0
+        }.getOrDefault(false)
+
     val isAuto: Boolean
         get() = name.contains("auto", ignoreCase = true)
 }
@@ -99,11 +104,28 @@ data class ParadiseNode(
         ).distinct().joinToString(" • ").ifBlank { "Paradise" }
 }
 
+data class ServerLocations(
+    val nodes: List<ParadiseNode> = emptyList(),
+    val autoName: String? = null,
+) {
+    val manualNodes = nodes.filterNot { it.name == autoName || it.name.contains("auto", ignoreCase = true) }
+
+    fun label(id: String, activeProfile: String? = null): Pair<String, String> {
+        val selected = if (id == "auto") autoName else nodes.firstOrNull { it.id == id }?.name
+        val fallback = if (id == "auto") "Auto" else "Paradise"
+        val (title, note) = splitServerLabel(selected.orEmpty())
+        val (activeTitle, activeNote) = splitServerLabel(activeProfile.orEmpty())
+        return title.ifBlank { activeTitle.ifBlank { fallback } } to
+            note.ifBlank { if (title.isBlank() || activeTitle == title) activeNote else "" }
+    }
+}
+
+private val serverIconPrefix = Regex("^(?:(?:[\\x{1F1E6}-\\x{1F1FF}]{2}|[⭐🌟★☆🌐])\\uFE0F?\\s*)+")
 private val serverNotePattern = Regex("\\[([^\\[\\]]+)]")
 
 /** Server title plus the bracket note, without the brackets. */
 internal fun splitServerLabel(raw: String): Pair<String, String> {
-    val trimmed = raw.trim()
+    val trimmed = raw.trim().replace(serverIconPrefix, "")
     val notes = serverNotePattern.findAll(trimmed)
         .map { it.groupValues[1].trim() }
         .filter { it.isNotEmpty() }
@@ -112,7 +134,7 @@ internal fun splitServerLabel(raw: String): Pair<String, String> {
     val name = trimmed.replace(serverNotePattern, " ")
         .replace(Regex("\\s+"), " ")
         .trim()
-        .ifBlank { trimmed }
+        .replace(serverIconPrefix, "")
     return name to notes.joinToString(" · ")
 }
 

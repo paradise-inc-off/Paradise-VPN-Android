@@ -80,6 +80,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import su.paradisevpn.android.data.ServerLocations
 import su.paradisevpn.android.data.splitServerLabel
 import su.paradisevpn.android.ui.components.paradiseBottomClearance
 import su.paradisevpn.android.data.ParadiseNode
@@ -179,7 +180,7 @@ private fun tcpHandshakeMs(host: InetAddress, port: Int): Long {
 @Composable
 fun ServersScreen(
     selectedId: String,
-    nodes: List<ParadiseNode>,
+    locations: ServerLocations,
     loading: Boolean,
     error: String?,
     access: VpnAccessState,
@@ -241,14 +242,15 @@ fun ServersScreen(
     val context = androidx.compose.ui.platform.LocalContext.current
     val pinnedStore = remember(context) { PinnedServersStore(context) }
     var pinnedIds by remember { mutableStateOf(pinnedStore.pinnedIds()) }
-    val items = remember(nodes, pinnedIds) {
+    val nodes = locations.manualNodes
+    val items = remember(locations, pinnedIds) {
         buildList {
-            add(ServerItem("auto", "", "Auto", tr("Обход глушилок | работает Gemini", "Bypasses blocks | Gemini works"), null, null, true))
+            val (autoTitle, autoNote) = locations.label("auto")
+            add(ServerItem("auto", "", autoTitle, autoNote, null, null, true))
             nodes
-                .filterNot { it.name.contains("auto", ignoreCase = true) }
                 .sortedWith(compareByDescending<ParadiseNode> { it.id in pinnedIds }.thenBy { it.displayName })
                 .forEach { node ->
-                    val (title, note) = splitServerLabel(node.displayName)
+                    val (title, note) = splitServerLabel(node.name)
                     add(ServerItem(node.id, countryFlag(node.countryCode), title, note, node.address, node.port))
                 }
         }

@@ -8,6 +8,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 
 data class ParadiseUiState(
@@ -31,7 +33,7 @@ data class ParadiseUiState(
     val referralInfo: ParadiseReferralInfo? = null,
     val giftConfig: ParadiseGiftConfig? = null,
     val tickets: TicketListResponse? = null,
-    val subscriptionNodes: List<ParadiseNode> = emptyList(),
+    val locations: ServerLocations = ServerLocations(),
     val nodesLoading: Boolean = false,
     val nodesError: String? = null,
     val ticketDetail: ParadiseTicketDetail? = null,
@@ -67,6 +69,7 @@ class ParadiseSessionController(context: Context) {
     private val refreshSettings = SubscriptionRefreshSettings(appContext)
     private val configCache = SubscriptionConfigCache(appContext)
     private val trialOfferPreferences = TrialOfferPreferences(appContext)
+    private var dashboardRequest = 0L
     private var lastKnownBalanceRubles: Double? = null
     private var lastKnownDeviceHwids: Set<String>? = null
 
@@ -75,7 +78,6 @@ class ParadiseSessionController(context: Context) {
             refreshOnLaunch = refreshSettings.refreshOnLaunch,
             refreshIntervalHours = refreshSettings.intervalHours,
             lastSubscriptionRefreshMillis = refreshSettings.lastRefreshMillis,
-            subscriptionNodes = configCache.loadNodes(),
             user = configCache.loadUser(),
             subscription = configCache.loadSubscription(),
             balance = configCache.loadBalance(),
@@ -95,7 +97,9 @@ class ParadiseSessionController(context: Context) {
 
         val cachedUser = configCache.loadUser()
         val cachedSub = configCache.loadSubscription()
-        val cachedNodes = configCache.loadNodes()
+        val generation = tokenStore.generation()
+        val cachedLocations = withContext(Dispatchers.IO) { configCache.loadLocations() }
+        if (tokenStore.generation() != generation) return
         val cachedBalance = configCache.loadBalance()
 
         state = state.copy(
@@ -104,7 +108,7 @@ class ParadiseSessionController(context: Context) {
             initialSync = false,
             user = cachedUser ?: state.user,
             subscription = cachedSub ?: state.subscription,
-            subscriptionNodes = if (cachedNodes.isNotEmpty()) cachedNodes else state.subscriptionNodes,
+            locations = if (cachedLocations.nodes.isNotEmpty()) cachedLocations else state.locations,
             balance = cachedBalance ?: state.balance,
             error = null,
         )
@@ -332,6 +336,8 @@ class ParadiseSessionController(context: Context) {
     suspend fun refreshDashboard(forceSubscriptionRefresh: Boolean = false, initialBootstrap: Boolean = false) {
         if (!state.authenticated) return
         val generation = tokenStore.generation()
+        val requestId = ++dashboardRequest
+        val initialRevision = SubscriptionConfigCache.changes.value
         state = state.copy(refreshing = true)
 
         try {
@@ -360,41 +366,46 @@ class ParadiseSessionController(context: Context) {
                 ?.subscriptionUrl
                 ?.takeIf { it.isNotBlank() }
             if (generation != tokenStore.generation()) return
-            if (access.allowed && subscriptionUrl != null) {
-                configCache.subscriptionUrl = subscriptionUrl
+            if (requestId != dashboardRequest) return
+            if (initialRevision != SubscriptionConfigCache.changes.value) {
+                state = state.copy(refreshing = false, initialSync = false)
+                return
+            }
+            val binding = if (subscription != null && subscriptionUrl != null) {
+                configCache.bind(user.id, subscription)
             } else {
                 configCache.clearVpnAccess()
+                null
             }
-
-            val cachedNodes = if (access.allowed) configCache.loadNodes() else emptyList()
-            val shouldRefreshSubscription = forceSubscriptionRefresh || cachedNodes.isEmpty()
-            val nodesResult = subscriptionUrl
-                ?.takeIf { shouldRefreshSubscription }
-                ?.let { url -> retryResult(initialBootstrap) { subscriptionClient.loadNodes(url) } }
-            if (generation != tokenStore.generation()) return
-            val fetchedNodes = nodesResult?.getOrNull()
-            if (fetchedNodes != null) {
-                configCache.saveNodes(fetchedNodes)
-                // A refresh is considered complete only when the connection profiles are
-                // fresh too. This keeps the 12h cache age honest for the VPN service.
-                retryResult(initialBootstrap) { subscriptionClient.loadXrayProfiles(subscriptionUrl) }
-                    .getOrNull()
-                    ?.let { profiles ->
-                        if (generation != tokenStore.generation()) return
-                        configCache.saveProfiles(profiles)
-                        refreshSettings.markRefreshed()
-                    }
+            val cachedLocations = withContext(Dispatchers.IO) {
+                binding?.let { configCache.snapshot(it)?.locations() } ?: ServerLocations()
             }
-            if (generation != tokenStore.generation()) return
+            if (generation != tokenStore.generation() || requestId != dashboardRequest) return
+            val shouldRefreshSubscription = forceSubscriptionRefresh || cachedLocations.nodes.isEmpty()
+            val nodesResult = binding?.takeIf { shouldRefreshSubscription }?.let {
+                retryResult(initialBootstrap) { configCache.refresh(it, subscriptionClient).locations() }
+            }
+            if (generation != tokenStore.generation() || requestId != dashboardRequest) return
+            val denied = nodesResult?.exceptionOrNull() is FeedAccessDenied
             val nodesError = nodesResult?.exceptionOrNull()?.let(::readableNodeError)
+            val fetchedLocations = nodesResult?.getOrNull()
             val finalAccess = resolveVpnAccess(
                 subscription = subscription,
                 devices = devices,
                 currentHwid = currentDeviceHwid(),
                 nodeError = nodesError,
             )
-            if (!finalAccess.allowed) configCache.clearVpnAccess()
-            val nodes = if (finalAccess.allowed) fetchedNodes ?: cachedNodes else emptyList()
+            val locations = if (finalAccess.allowed && !denied) fetchedLocations ?: cachedLocations else ServerLocations()
+            val expectedBinding = if (denied) null else binding
+            if (configCache.binding() != expectedBinding) {
+                state = state.copy(refreshing = false, initialSync = false, locations = ServerLocations())
+                return
+            }
+            val visibleSubscription = if (denied) subscription?.copy(subscriptionUrl = null) else subscription
+            state = state.copy(
+                subscription = visibleSubscription, devices = devices,
+                locations = locations, nodesError = nodesError, nodesLoading = false,
+            )
 
             val balance = runCatching { api.getBalance() }.getOrNull()
             val paymentMethods = runCatching { api.getPaymentMethods() }.getOrNull()
@@ -405,7 +416,11 @@ class ParadiseSessionController(context: Context) {
             val giftConfig = runCatching { api.getGiftConfig() }.getOrNull()
             val tickets = runCatching { api.getTickets() }.getOrNull()
             val trialInfo = runCatching { api.getTrialInfo() }.getOrNull()
-            if (generation != tokenStore.generation()) return
+            if (generation != tokenStore.generation() || requestId != dashboardRequest) return
+            if (configCache.binding() != expectedBinding) {
+                state = state.copy(refreshing = false, initialSync = false, locations = ServerLocations())
+                return
+            }
             val effectiveBalance = balance ?: ParadiseBalance(user.balanceKopeks, user.balanceRubles)
             val currentBalanceRubles = effectiveBalance.balanceRubles
             val prevBalance = lastKnownBalanceRubles
@@ -445,9 +460,6 @@ class ParadiseSessionController(context: Context) {
             }
 
             configCache.saveUser(user)
-            if (subscription != null && finalAccess.allowed) {
-                configCache.saveSubscription(subscription)
-            }
             configCache.saveBalance(effectiveBalance)
 
             checkDeviceChanges(devices)
@@ -457,7 +469,7 @@ class ParadiseSessionController(context: Context) {
                 initialSync = false,
                 refreshing = false,
                 user = user,
-                subscription = subscription,
+                subscription = visibleSubscription,
                 devices = devices,
                 deviceReductionInfo = deviceReductionInfo,
                 balance = effectiveBalance,
@@ -470,9 +482,9 @@ class ParadiseSessionController(context: Context) {
                 referralInfo = referralInfo ?: state.referralInfo,
                 giftConfig = giftConfig ?: state.giftConfig,
                 tickets = tickets ?: state.tickets,
-                subscriptionNodes = nodes,
+                locations = locations,
                 nodesLoading = false,
-                nodesError = if (finalAccess.allowed) nodesError else null,
+                nodesError = nodesError,
                 refreshOnLaunch = refreshSettings.refreshOnLaunch,
                 refreshIntervalHours = refreshSettings.intervalHours,
                 lastSubscriptionRefreshMillis = refreshSettings.lastRefreshMillis,
@@ -483,6 +495,8 @@ class ParadiseSessionController(context: Context) {
                 error = null,
             )
         } catch (error: Exception) {
+            if (error is CancellationException) throw error
+            if (requestId != dashboardRequest) return
             if (generation != tokenStore.generation() && (!state.authenticated || tokenStore.hasSession())) return
             if (!tokenStore.hasSession()) {
                 configCache.clear()
@@ -502,7 +516,7 @@ class ParadiseSessionController(context: Context) {
                     initialSync = false,
                     refreshing = false,
                     nodesLoading = false,
-                    error = if (state.subscriptionNodes.isEmpty()) readableError(error) else null,
+                    error = if (state.locations.nodes.isEmpty()) readableError(error) else null,
                 )
             }
         }
@@ -539,6 +553,11 @@ class ParadiseSessionController(context: Context) {
     }
 
     suspend fun refreshNodes() {
+        val binding = configCache.binding()
+        if (binding == null || binding.url != state.subscription?.subscriptionUrl) {
+            refreshDashboard(forceSubscriptionRefresh = true)
+            return
+        }
         val generation = tokenStore.generation()
         val access = resolveVpnAccess(
             subscription = state.subscription,
@@ -548,34 +567,32 @@ class ParadiseSessionController(context: Context) {
         )
         if (!access.allowed) {
             configCache.clearVpnAccess()
-            state = state.copy(subscriptionNodes = emptyList(), nodesError = null, nodesLoading = false)
-            return
-        }
-        val url = state.subscription?.subscriptionUrl
-        if (url.isNullOrBlank()) {
-            state = state.copy(nodesError = t("Ссылка подписки пока недоступна", "Subscription link is not available yet"))
+            state = state.copy(locations = ServerLocations(), nodesError = null, nodesLoading = false)
             return
         }
         state = state.copy(nodesLoading = true, nodesError = null)
         try {
-            val nodes = subscriptionClient.loadNodes(url)
-            val profiles = subscriptionClient.loadXrayProfiles(url)
-            tokenStore.withGeneration(generation) {
-                if (configCache.subscriptionUrl != url) return@withGeneration false
-                configCache.saveNodes(nodes)
-                configCache.saveProfiles(profiles)
-                refreshSettings.markRefreshed()
-                true
-            }.takeIf { it == true } ?: return
+            val locations = configCache.refresh(binding, subscriptionClient).locations()
+            if (generation != tokenStore.generation()) return
+            if (configCache.binding() != binding) {
+                state = state.copy(nodesLoading = false)
+                return
+            }
             state = state.copy(
-                subscriptionNodes = nodes,
+                locations = locations,
                 nodesLoading = false,
                 nodesError = null,
                 lastSubscriptionRefreshMillis = refreshSettings.lastRefreshMillis,
             )
         } catch (error: Exception) {
-            if (generation == tokenStore.generation()) {
-                state = state.copy(nodesLoading = false, nodesError = readableNodeError(error))
+            if (error is CancellationException) throw error
+            if (generation == tokenStore.generation() && (configCache.binding() == binding ||
+                    error is FeedAccessDenied && configCache.binding() == null)) {
+                state = state.copy(
+                    nodesLoading = false, nodesError = readableNodeError(error),
+                    locations = if (error is FeedAccessDenied) ServerLocations() else state.locations,
+                    subscription = if (error is FeedAccessDenied) state.subscription?.copy(subscriptionUrl = null) else state.subscription,
+                )
             }
         }
     }
@@ -770,7 +787,9 @@ class ParadiseSessionController(context: Context) {
         state = state.copy(revokeLoading = true, error = null, message = null)
         return try {
             api.revokeSubscription(subscription.id)
-            configCache.clear()
+            dashboardRequest++
+            configCache.clearVpnAccess()
+            state = state.copy(subscription = subscription.copy(subscriptionUrl = null), locations = ServerLocations())
             refreshSettings.resetLastRefresh()
             state = state.copy(
                 revokeLoading = false,
@@ -1072,7 +1091,9 @@ class ParadiseSessionController(context: Context) {
             if (waitMs > 0L) delay(waitMs)
             val attempt = runCatching { block() }
             last = attempt
-            if (attempt.isSuccess) return attempt
+            val failure = attempt.exceptionOrNull()
+            if (failure is CancellationException) throw failure
+            if (attempt.isSuccess || failure is FeedAccessDenied) return attempt
         }
         return last ?: runCatching { block() }
     }

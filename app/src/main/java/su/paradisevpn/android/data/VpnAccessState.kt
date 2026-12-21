@@ -1,5 +1,11 @@
 package su.paradisevpn.android.data
 
+import java.time.Instant
+import java.time.OffsetDateTime
+
+internal fun subscriptionEnded(endDate: String, now: Instant = Instant.now()): Boolean =
+    runCatching { !OffsetDateTime.parse(endDate).toInstant().isAfter(now) }.getOrDefault(false)
+
 enum class VpnAccessBlockReason {
     NO_SUBSCRIPTION,
     EXPIRED,
@@ -29,7 +35,7 @@ fun resolveVpnAccess(
     if (subscription == null) {
         return VpnAccessState(false, VpnAccessBlockReason.NO_SUBSCRIPTION)
     }
-    if (subscription.isExpired || subscription.status.equals("expired", ignoreCase = true)) {
+    if (subscription.isExpired || subscriptionEnded(subscription.endDate) || subscription.status.equals("expired", ignoreCase = true)) {
         return VpnAccessState(false, VpnAccessBlockReason.EXPIRED)
     }
     if (!subscription.isActive) {

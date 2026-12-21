@@ -101,7 +101,7 @@ class ParadiseVpnTileService : TileService() {
         }
         val detail = when (status.phase) {
             VpnPhase.CONNECTED -> status.profileName?.let { str(R.string.tile_connected_profile, it) } ?: str(R.string.tile_connected)
-            VpnPhase.CONNECTING -> str(R.string.tile_connecting)
+            VpnPhase.CONNECTING -> status.detail ?: str(R.string.tile_connecting)
             VpnPhase.DISCONNECTING -> str(R.string.tile_disconnecting)
             VpnPhase.ERROR -> str(R.string.tile_error)
             VpnPhase.DISCONNECTED -> str(R.string.tile_disconnected)

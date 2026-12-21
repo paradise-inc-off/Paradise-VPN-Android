@@ -56,4 +56,9 @@ class VpnAccessStateTest {
             resolveVpnAccess(subscription(), devices, "phone").reason,
         )
     }
+
+    @Test fun expiredCachedTimestampOverridesOldActiveFlag() {
+        val stale = subscription().copy(endDate = "2020-01-01T00:00:00+03:00")
+        org.junit.Assert.assertEquals(VpnAccessBlockReason.EXPIRED, resolveVpnAccess(stale, null, "local").reason)
+    }
 }

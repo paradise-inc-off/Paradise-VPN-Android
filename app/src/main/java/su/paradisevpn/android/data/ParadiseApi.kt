@@ -515,7 +515,9 @@ class ParadiseApi(
 
         if (response.code == 401 || response.code == 403) {
             // Truly invalid or expired refresh token on the backend
-            tokenStore.withGeneration(generation) { tokenStore.clear() }
+            tokenStore.withGeneration(generation) {
+                tokenStore.endSession { SubscriptionConfigCache(appContext).clear() }
+            }
             throw expired
         }
 

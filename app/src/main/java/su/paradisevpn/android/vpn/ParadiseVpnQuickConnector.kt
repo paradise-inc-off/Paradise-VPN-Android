@@ -1,6 +1,8 @@
 package su.paradisevpn.android.vpn
 
 import android.content.Context
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import su.paradisevpn.android.R
 import su.paradisevpn.android.data.ParadiseApi
 import su.paradisevpn.android.data.BackendSubscriptionClient
@@ -21,9 +23,15 @@ object ParadiseVpnQuickConnector {
         val cache = SubscriptionConfigCache(appContext)
         val api = ParadiseApi(tokenStore, appContext)
         val client = BackendSubscriptionClient(appContext)
+        val generation = tokenStore.generation()
+        val revision = SubscriptionConfigCache.changes.value
+        val user = api.getMe()
         val subscription = api.getSubscription().subscription
         val devices = subscription?.let { api.getDevices(it.id) }
         val access = resolveVpnAccess(subscription, devices, client.deviceHwid())
+        check(generation == tokenStore.generation() && revision == SubscriptionConfigCache.changes.value) {
+            localizedString(appContext, R.string.quick_login_required)
+        }
         if (!access.allowed) {
             cache.clearVpnAccess()
             val message = when (access.reason) {
@@ -36,29 +44,31 @@ object ParadiseVpnQuickConnector {
             error(message)
         }
         val subscriptionUrl = subscription?.subscriptionUrl?.takeIf { it.isNotBlank() }
-            ?: error(localizedString(appContext, R.string.quick_subscription_url_missing))
-        cache.subscriptionUrl = subscriptionUrl
-        cache.saveSubscription(subscription)
+            ?: run {
+                cache.clearVpnAccess()
+                error(localizedString(appContext, R.string.quick_subscription_url_missing))
+            }
+        val binding = cache.bind(user.id, subscription)
 
         val selectedId = VpnSelectionStore(appContext).selectedServerId()
         val isAuto = selectedId == "auto"
         val node = if (isAuto) {
             null
         } else {
-            val cachedNodes = cache.loadNodes()
-            val nodes = if (cachedNodes.isNotEmpty()) cachedNodes else {
-                runCatching { client.loadNodes(subscriptionUrl).also(cache::saveNodes) }
-                    .getOrDefault(emptyList())
-            }
+            val cachedNodes = withContext(Dispatchers.IO) { cache.snapshot(binding)?.nodes.orEmpty() }
+            val nodes = cachedNodes.ifEmpty { cache.refresh(binding, client).nodes }
             nodes.firstOrNull { it.id == selectedId }
         }
 
+        check(generation == tokenStore.generation() && cache.binding() == binding) {
+            localizedString(appContext, R.string.quick_login_required)
+        }
         if (!isAuto && node == null) {
             VpnSelectionStore(appContext).saveSelectedServerId("auto")
         }
 
         val effectiveAuto = isAuto || node == null
-        val profileName = if (effectiveAuto) "Auto" else node!!.displayName
+        val profileName = node?.displayName ?: "Auto"
         ParadiseVpnService.connect(
             context = appContext,
             subscriptionUrl = subscriptionUrl,

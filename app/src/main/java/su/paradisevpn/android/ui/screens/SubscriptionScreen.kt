@@ -168,22 +168,13 @@ fun SubscriptionScreen(
             Column(Modifier.padding(22.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconTile(AppIcons.WorkspacePremium)
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(horizontal = 14.dp),
-                    ) {
-                        Text(
-                            subscription?.tariffName?.takeIf { it.isNotBlank() } ?: "Paradise",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                        Text(
-                            if (subscription == null) tr("Нет активного тарифа", "No active plan") else tr("Текущий тариф", "Current plan"),
-                            style = MaterialTheme.typography.headlineSmall,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
+                    Text(
+                        if (subscription == null) tr("Нет активной подписки", "No active subscription")
+                        else tr("Подписка", "Subscription"),
+                        modifier = Modifier.weight(1f).padding(horizontal = 14.dp),
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold,
+                    )
                     AnimatedVisibility(
                         visible = subscription?.isActive == true,
                         enter = fadeIn() + expandVertically(),
@@ -215,7 +206,7 @@ fun SubscriptionScreen(
                     )
                 } else {
                     Text(
-                        tr("Выберите тариф и оплатите подписку.", "Choose a plan and purchase a subscription."),
+                        tr("Выберите срок подписки и перейдите к оплате.", "Choose a subscription period and proceed to payment."),
                         color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f),
                     )
                 }
@@ -235,7 +226,7 @@ fun SubscriptionScreen(
                         .height(52.dp),
                     shape = ParadiseShape,
                 ) {
-                    Text(if (subscription == null) tr("Выбрать тариф", "Choose a plan") else tr("Продлить подписку", "Renew subscription"), fontWeight = FontWeight.Bold)
+                    Text(if (subscription == null) tr("Оформить подписку", "Subscribe") else tr("Продлить подписку", "Renew subscription"), fontWeight = FontWeight.Bold)
                 }
             }
         }
@@ -635,7 +626,7 @@ fun SubscriptionScreen(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconTile(AppIcons.WorkspacePremium)
                     Column(Modifier.padding(start = 14.dp)) {
-                        Text(tr("Выберите тариф", "Choose a plan"), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                        Text(tr("Выберите срок подписки", "Choose a subscription period"), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                         Text(tr("Оплата с баланса Paradise", "Paid from your Paradise balance"), color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
@@ -648,10 +639,23 @@ fun SubscriptionScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.5.dp)
-                        Text("  " + tr("Загружаем тарифы…", "Loading plans…"))
+                        Text("  " + tr("Загружаем условия подписки…", "Loading subscription options…"))
                     }
                 } else {
                     tariffs.forEach { tariff ->
+                        val details = listOfNotNull(
+                            tariff.trafficLabel.takeIf { it.isNotBlank() },
+                            tr("${tariff.deviceLimit} устройств", "${tariff.deviceLimit} devices"),
+                            tr("Серверов: ${tariff.serversCount}", "Servers: ${tariff.serversCount}"),
+                        ).joinToString(" • ")
+                        if (tariffs.size == 1) {
+                            Text(
+                                details,
+                                modifier = Modifier.padding(bottom = 10.dp),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            return@forEach
+                        }
                         Card(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -672,14 +676,7 @@ fun SubscriptionScreen(
                         ) {
                             Column(Modifier.padding(16.dp)) {
                                 Text(tariff.name, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                                Text(
-                                    listOfNotNull(
-                                        tariff.trafficLabel.takeIf { it.isNotBlank() },
-                                        tr("${tariff.deviceLimit} устройств", "${tariff.deviceLimit} devices"),
-                                        tr("${tariff.serversCount} сервер", "${tariff.serversCount} server"),
-                                    ).joinToString(" • "),
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
+                                Text(details, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
                     }
@@ -1168,7 +1165,7 @@ private fun RenewalPriceBreakdown(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             RenewalPriceLine(
-                label = tr("Тариф: $periodTitle", "Plan: $periodTitle"),
+                label = tr("Подписка: $periodTitle", "Subscription: $periodTitle"),
                 value = formatMoney(split.tariffKopeks),
             )
             RenewalPriceLine(
