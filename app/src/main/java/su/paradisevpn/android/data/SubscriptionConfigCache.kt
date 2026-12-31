@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import su.paradisevpn.android.vpn.XrayTunConfigAdapter
 
 internal data class FeedBinding(val accountId: Long, val subscriptionId: Long, val url: String, val key: String) {
     fun matches(account: Long, subscription: Long, link: String) =
@@ -29,7 +30,7 @@ internal data class FeedSnapshot(
         val auto = profiles.firstOrNull { it.isAuto } ?: profiles.firstOrNull { it.hasBalancer }
         val name = auto?.name?.takeIf { it.isNotBlank() }
             ?: nodes.firstOrNull { it.name.contains("auto", ignoreCase = true) }?.name
-        return ServerLocations(nodes, name)
+        return ServerLocations(XrayTunConfigAdapter.withLocationProbes(nodes, profiles, auto), name)
     }
 }
 

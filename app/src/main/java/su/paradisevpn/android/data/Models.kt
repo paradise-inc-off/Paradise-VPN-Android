@@ -79,6 +79,8 @@ data class ParadiseXrayProfile(
         get() = name.contains("auto", ignoreCase = true)
 }
 
+data class LocationProbeEndpoint(val address: String, val port: Int, val fallback: Boolean = false)
+
 data class ParadiseNode(
     val id: String,
     val name: String,
@@ -89,6 +91,7 @@ data class ParadiseNode(
     val security: String?,
     val countryCode: String?,
     val rawConfig: String,
+    val probeEndpoints: List<LocationProbeEndpoint> = emptyList(),
 ) {
     /** Human-facing server name without a leading country flag. */
     val displayName: String

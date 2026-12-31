@@ -75,11 +75,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import su.paradisevpn.android.data.LocationProbeEndpoint
 import su.paradisevpn.android.data.ServerLocations
 import su.paradisevpn.android.data.splitServerLabel
 import su.paradisevpn.android.ui.components.paradiseBottomClearance
@@ -116,8 +120,7 @@ private data class ServerItem(
     val flag: String,
     val name: String,
     val subtitle: String,
-    val address: String?,
-    val port: Int?,
+    val endpoints: List<LocationProbeEndpoint> = emptyList(),
     val auto: Boolean = false,
 )
 
@@ -128,14 +131,21 @@ private data class ServerItem(
 private val pingSlots = Semaphore(4)
 
 /** TCP handshake only. DNS is resolved first so it does not inflate the number. */
-private suspend fun measurePingMs(address: String?, port: Int?): Long = withContext(Dispatchers.IO) {
-    if (address.isNullOrBlank()) return@withContext -1L
-    val resolvedPort = port?.takeIf { it > 0 } ?: 443
+private suspend fun measureLocationMs(endpoints: List<LocationProbeEndpoint>): Long = coroutineScope {
+    val results = endpoints.map { endpoint ->
+        async { endpoint.fallback to measurePingMs(endpoint.address, endpoint.port) }
+    }.awaitAll().filter { (_, sample) -> sample >= 0L }
+    results.filterNot { (fallback, _) -> fallback }.minOfOrNull { (_, sample) -> sample }
+        ?: results.minOfOrNull { (_, sample) -> sample }
+        ?: -1L
+}
+
+private suspend fun measurePingMs(address: String, port: Int): Long = withContext(Dispatchers.IO) {
     pingSlots.withPermit {
         val host = resolvePingHost(address) ?: return@withContext -1L
         val samples = buildList {
             repeat(2) {
-                val sample = tcpHandshakeMs(host, resolvedPort)
+                val sample = tcpHandshakeMs(host, port)
                 if (sample >= 0L) add(sample)
             }
         }
@@ -246,12 +256,17 @@ fun ServersScreen(
     val items = remember(locations, pinnedIds) {
         buildList {
             val (autoTitle, autoNote) = locations.label("auto")
-            add(ServerItem("auto", "", autoTitle, autoNote, null, null, true))
+            add(ServerItem("auto", "", autoTitle, autoNote, auto = true))
             nodes
                 .sortedWith(compareByDescending<ParadiseNode> { it.id in pinnedIds }.thenBy { it.displayName })
                 .forEach { node ->
                     val (title, note) = splitServerLabel(node.name)
-                    add(ServerItem(node.id, countryFlag(node.countryCode), title, note, node.address, node.port))
+                    val endpoints = node.probeEndpoints.ifEmpty {
+                        node.address?.takeIf { it.isNotBlank() }?.let {
+                            listOf(LocationProbeEndpoint(it, node.port?.takeIf { port -> port in 1..65535 } ?: 443))
+                        }.orEmpty()
+                    }
+                    add(ServerItem(node.id, countryFlag(node.countryCode), title, note, endpoints))
                 }
         }
     }
@@ -265,7 +280,7 @@ fun ServersScreen(
         if (item.auto) return
         pingStates[item.id] = PingState.Measuring
         scope.launch {
-            val ms = measurePingMs(item.address, item.port)
+            val ms = measureLocationMs(item.endpoints)
             pingStates[item.id] = if (ms >= 0) PingState.Success(ms) else PingState.Error
         }
     }

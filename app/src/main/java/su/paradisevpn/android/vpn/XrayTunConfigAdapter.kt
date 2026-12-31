@@ -3,6 +3,8 @@ package su.paradisevpn.android.vpn
 import org.json.JSONArray
 import org.json.JSONObject
 import su.paradisevpn.android.data.FragmentationOptions
+import su.paradisevpn.android.data.LocationProbeEndpoint
+import su.paradisevpn.android.data.ParadiseNode
 import su.paradisevpn.android.data.ParadiseXrayProfile
 import su.paradisevpn.android.data.SubscriptionFeedException
 import java.util.Locale
@@ -397,6 +399,16 @@ object XrayTunConfigAdapter {
             )
         }
 
+        return chooseManualProfile(profiles, selectedName, selectedAddress, selectedPort, ::endpoints)
+    }
+
+    private fun chooseManualProfile(
+        profiles: List<ParadiseXrayProfile>,
+        selectedName: String,
+        selectedAddress: String?,
+        selectedPort: Int?,
+        endpointsFor: (ParadiseXrayProfile) -> List<Pair<String, Int?>>,
+    ): ParadiseXrayProfile {
         val address = selectedAddress?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotBlank() }
 
         val manualProfiles = profiles.filter { !it.isAuto }
@@ -406,7 +418,7 @@ object XrayTunConfigAdapter {
 
         if (address != null) {
             val matches = manualProfiles.filter { profile ->
-                endpoints(profile).any { (host, port) ->
+                endpointsFor(profile).any { (host, port) ->
                     host == address && (selectedPort == null || port == selectedPort)
                 }
             }
@@ -419,6 +431,76 @@ object XrayTunConfigAdapter {
             "Paradise Backend не выдал Xray JSON для «$selectedName». Проверьте Xray JSON Response Rule/Template.",
         )
     }
+
+    internal fun withLocationProbes(
+        nodes: List<ParadiseNode>,
+        profiles: List<ParadiseXrayProfile>,
+        autoProfile: ParadiseXrayProfile?,
+    ): List<ParadiseNode> {
+        val manualProfiles = profiles.filter { it != autoProfile && !it.isAuto }
+        val matches = mutableMapOf<String, List<Pair<String, Int?>>>()
+        val probes = mutableMapOf<String, List<LocationProbeEndpoint>>()
+        return nodes.map { node ->
+            val profile = runCatching {
+                chooseManualProfile(manualProfiles, node.name, node.address, node.port) {
+                    matches.getOrPut(it.id) { endpoints(it) }
+                }
+            }.getOrNull() ?: return@map node
+            node.copy(probeEndpoints = probes.getOrPut(profile.id) { readLocationProbes(profile) })
+        }
+    }
+
+    private fun readLocationProbes(profile: ParadiseXrayProfile): List<LocationProbeEndpoint> {
+        val config = JSONObject(profile.rawConfig)
+        val outbounds = objects(config.optJSONArray("outbounds")).filter { outbound ->
+            val protocol = outbound.optString("protocol").lowercase(Locale.US)
+            protocol in outboundProtocols && protocol !in setOf("freedom", "block", "blackhole", "dns", "loopback")
+        }
+        val routing = config.optJSONObject("routing")
+        val balancers = objects(routing?.optJSONArray("balancers"))
+        val defaultFields = setOf("type", "ruleTag", "network", "outboundTag", "balancerTag")
+        val route = objects(routing?.optJSONArray("rules")).firstOrNull { rule ->
+            rule.keys().asSequence().all { it in defaultFields } &&
+                rule.optString("network").replace(" ", "") in setOf("", "tcp,udp", "udp,tcp") &&
+                (outbounds.any { it.optString("tag") == rule.optString("outboundTag") && rule.has("outboundTag") } ||
+                    balancers.any { it.optString("tag") == rule.optString("balancerTag") && rule.has("balancerTag") })
+        }
+        val outboundTag = route?.optString("outboundTag").orEmpty()
+        val balancerTag = route?.optString("balancerTag").orEmpty()
+        val taggedOutbounds = when {
+            outboundTag.isNotBlank() -> outbounds.filter { it.optString("tag") == outboundTag }.map { it to false }
+            balancers.isEmpty() -> outbounds.map { it to false }
+            else -> balancers.filter { balancerTag.isBlank() || balancerTag == it.optString("tag") }
+                .flatMap { balancer ->
+                    val selectors = balancer.optJSONArray("selector")
+                    val prefixes = (0 until (selectors?.length() ?: 0))
+                        .mapNotNull { selectors?.opt(it) as? String }
+                    val fallback = balancer.optString("fallbackTag")
+                    outbounds.mapNotNull { outbound ->
+                        val tag = outbound.optString("tag")
+                        when {
+                            tag.isBlank() -> null
+                            prefixes.any { tag.startsWith(it) } -> outbound to false
+                            tag == fallback -> outbound to true
+                            else -> null
+                        }
+                    }
+                }
+        }
+        return taggedOutbounds.flatMap { (outbound, fallback) ->
+            val settings = outbound.optJSONObject("settings") ?: return@flatMap emptyList()
+            val servers = settings.optJSONArray("vnext") ?: settings.optJSONArray("servers")
+            val endpoints = if (servers == null) listOf(settings) else objects(servers)
+            endpoints.mapNotNull { endpoint ->
+                val host = (endpoint.opt("address") as? String)?.trim().orEmpty()
+                val port = endpoint.optInt("port")
+                if (host.isEmpty() || port !in 1..65535) null else LocationProbeEndpoint(host, port, fallback)
+            }
+        }.sortedBy { it.fallback }.distinctBy { it.address.lowercase(Locale.US) to it.port }
+    }
+
+    private fun objects(array: JSONArray?): List<JSONObject> =
+        (0 until (array?.length() ?: 0)).mapNotNull { array?.optJSONObject(it) }
 
     private fun endpoints(profile: ParadiseXrayProfile): List<Pair<String, Int?>> = buildList {
         val outbounds = JSONObject(profile.rawConfig).optJSONArray("outbounds") ?: return@buildList
