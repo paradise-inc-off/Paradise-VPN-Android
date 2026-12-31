@@ -477,18 +477,12 @@ class ParadiseApi(
         body: JSONObject? = null,
     ): HttpResponse {
         val generation = tokenStore.generation()
-        var access = tokenStore.withGeneration(generation) { tokenStore.accessToken() }
-        if (access == null) {
-            runCatching { refreshTokens(generation, expectedAccessToken = null) }
-            access = tokenStore.withGeneration(generation) { tokenStore.accessToken() }
-        }
-        var response = execute(method, path, body, access ?: throw sessionExpired())
-        if (response.code == 401) {
-            refreshTokens(generation, expectedAccessToken = access)
-            val newAccess = tokenStore.withGeneration(generation) { tokenStore.accessToken() }
-            if (!newAccess.isNullOrBlank()) {
-                response = execute(method, path, body, newAccess)
-            }
+        val original = sessionTokens(generation)
+        val access = original.first ?: refreshTokens(generation, original)
+        var response = execute(method, path, body, access)
+        if (response.code == 401 && original.first != null) {
+            val newAccess = refreshTokens(generation, original)
+            response = execute(method, path, body, newAccess)
         }
         if (generation != tokenStore.generation()) throw sessionExpired()
         ensureSuccess(response)
@@ -497,45 +491,44 @@ class ParadiseApi(
 
     private fun sessionExpired() = ApiException(401, t("Сессия истекла. Войдите снова.", "Session expired. Sign in again."))
 
-    private fun refreshTokens(generation: Long, expectedAccessToken: String?) = synchronized(REFRESH_LOCK) {
-        // Another request may already have rotated the token while this one waited.
-        val currentAccess = tokenStore.accessToken()
-        if (currentAccess != null && currentAccess != expectedAccessToken) return@synchronized
+    private fun sessionTokens(generation: Long): Pair<String?, String?> =
+        tokenStore.withGeneration(generation) {
+            tokenStore.accessToken() to tokenStore.refreshToken()
+        } ?: throw sessionExpired()
 
-        val expired = sessionExpired()
-        val refresh = tokenStore.withGeneration(generation) { tokenStore.refreshToken() } ?: throw expired
+    private fun refreshTokens(generation: Long, original: Pair<String?, String?>): String = synchronized(REFRESH_LOCK) {
+        val current = sessionTokens(generation)
+        val currentAccess = current.first
+        // Another request may have refreshed or rotated the token while this one waited.
+        if (currentAccess != null && current != original) return@synchronized currentAccess
 
-        val body = JSONObject().put("refresh_token", refresh)
+        val refresh = current.second ?: throw sessionExpired()
         val response = execute(
             method = "POST",
             path = "/cabinet/auth/refresh",
-            body = body,
+            body = JSONObject().put("refresh_token", refresh),
             bearerToken = refresh,
         )
 
-        if (response.code == 401 || response.code == 403) {
-            // Truly invalid or expired refresh token on the backend
-            tokenStore.withGeneration(generation) {
-                tokenStore.endSession { SubscriptionConfigCache(appContext).clear() }
-            }
-            throw expired
-        }
-
         if (response.code !in 200..299) {
-            // Transient server/gateway error (500, 502, 503, 504, 429)
-            // DO NOT clear tokenStore!
+            if (isSessionRefreshRejection(response.code, response.body)) {
+                tokenStore.withGeneration(generation) {
+                    tokenStore.endSession { SubscriptionConfigCache(appContext).clear() }
+                }
+                throw sessionExpired()
+            }
             throw ApiException(
                 response.code,
-                t("Сервер временно недоступен (${response.code})", "Server temporarily unavailable (${response.code})"),
+                t("Не удалось обновить сессию (HTTP ${response.code}). Повторите попытку.", "Could not refresh the session (HTTP ${response.code}). Try again."),
             )
         }
 
         val tokens = parseObject(response.body).toTokenResponse(fallbackRefreshToken = refresh)
-        if (tokens.accessToken.isNotBlank()) {
-            if (!tokenStore.save(generation, tokens.accessToken, tokens.refreshToken)) throw expired
-        } else {
+        if (tokens.accessToken.isBlank()) {
             throw ApiException(500, t("Некорректный ответ сервера при обновлении токена", "Invalid server response during token refresh"))
         }
+        if (!tokenStore.save(generation, tokens.accessToken, tokens.refreshToken, isRefresh = true)) throw sessionExpired()
+        tokens.accessToken
     }
 
     private fun execute(

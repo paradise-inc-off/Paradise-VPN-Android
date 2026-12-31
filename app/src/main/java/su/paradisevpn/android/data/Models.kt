@@ -464,12 +464,32 @@ internal fun JSONObject.toAuthResponse(): AuthResponse {
     )
 }
 
-internal fun JSONObject.toTokenResponse(fallbackRefreshToken: String = ""): TokenResponse = TokenResponse(
-    accessToken = optString("access_token", optString("token", "")),
-    refreshToken = optString("refresh_token").ifBlank { fallbackRefreshToken },
-    tokenType = optString("token_type", "bearer"),
-    expiresIn = optLong("expires_in", 900),
-)
+internal fun JSONObject.toTokenResponse(fallbackRefreshToken: String): TokenResponse {
+    val tokens = optJSONObject("data") ?: this
+    return TokenResponse(
+        accessToken = tokens.stringOrNull("access_token") ?: tokens.stringOrNull("token").orEmpty(),
+        refreshToken = tokens.stringOrNull("refresh_token") ?: fallbackRefreshToken,
+        tokenType = tokens.optString("token_type", "bearer"),
+        expiresIn = tokens.optLong("expires_in", 900),
+    )
+}
+
+internal fun isSessionRefreshRejection(status: Int, body: String): Boolean {
+    if (status != 401 && status != 403) return false
+    val error = runCatching { JSONObject(body) }.getOrNull() ?: return false
+    val details = error.optJSONObject("detail") ?: error
+    val code = (details.stringOrNull("code") ?: error.stringOrNull("error"))?.lowercase()
+    if (code in setOf("invalid_grant", "invalid_token", "invalid_refresh_token", "refresh_token_expired", "refresh_token_revoked")) {
+        return true
+    }
+
+    val message = (details.stringOrNull("message") ?: details.stringOrNull("detail")
+        ?: error.stringOrNull("detail") ?: error.stringOrNull("message") ?: error.stringOrNull("error"))
+        .orEmpty().lowercase()
+    val describesToken = "token" in message || "токен" in message
+    return describesToken && listOf("invalid", "expired", "revoked", "not found", "blacklisted", "истек", "истёк", "недейств", "отозва")
+        .any { it in message }
+}
 
 
 internal fun JSONObject.toRegisterResponse(): ParadiseRegisterResponse = ParadiseRegisterResponse(

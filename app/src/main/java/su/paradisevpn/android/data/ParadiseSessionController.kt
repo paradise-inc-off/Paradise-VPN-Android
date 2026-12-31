@@ -115,7 +115,7 @@ class ParadiseSessionController(context: Context) {
 
         try {
             val user = retryResult(initialBootstrap = true) { api.getMe() }.getOrElse { throw it }
-            configCache.saveUser(user)
+            if (tokenStore.withGeneration(generation) { configCache.saveUser(user) } == null) return
             state = state.copy(
                 user = user,
                 error = null,
@@ -125,6 +125,8 @@ class ParadiseSessionController(context: Context) {
                 initialBootstrap = true,
             )
         } catch (error: Exception) {
+            if (error is CancellationException) throw error
+            if (generation != tokenStore.generation() && (!state.authenticated || tokenStore.hasSession())) return
             if (!tokenStore.hasSession()) {
                 configCache.clear()
                 refreshSettings.resetLastRefresh()

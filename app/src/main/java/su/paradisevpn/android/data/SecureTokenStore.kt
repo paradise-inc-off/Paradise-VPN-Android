@@ -20,7 +20,7 @@ class SecureTokenStore(context: Context) {
         if (generation == expected) action() else null
     }
 
-    fun save(expected: Long, accessToken: String, refreshToken: String): Boolean =
+    fun save(expected: Long, accessToken: String, refreshToken: String, isRefresh: Boolean = false): Boolean =
         withGeneration(expected) {
             memAccess = accessToken
             memRefresh = refreshToken
@@ -28,14 +28,13 @@ class SecureTokenStore(context: Context) {
             val encryptedAccess = runCatching { cipher.encrypt(accessToken) }.getOrNull()
             val encryptedRefresh = runCatching { cipher.encrypt(refreshToken) }.getOrNull()
 
-            val editor = prefs.edit()
             if (encryptedAccess != null && encryptedRefresh != null) {
-                editor.putString(KEY_ACCESS, encryptedAccess)
-                editor.putString(KEY_REFRESH, encryptedRefresh)
-            } else {
-                editor.remove(KEY_ACCESS).remove(KEY_REFRESH)
+                prefs.edit().putString(KEY_ACCESS, encryptedAccess).putString(KEY_REFRESH, encryptedRefresh).commit()
+            } else if (!isRefresh) {
+                // A failed new login must not leave the previous account stored.
+                // During renewal, preserve the last encrypted copy of the same session.
+                prefs.edit().remove(KEY_ACCESS).remove(KEY_REFRESH).commit()
             }
-            editor.apply()
             true
         } ?: false
 
